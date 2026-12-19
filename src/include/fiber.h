@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ucontext.h>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -11,6 +12,7 @@ class Scheduler;
 class IOManager;
 class Fiber : public std::enable_shared_from_this<Fiber> {
   friend IOManager;
+  friend Scheduler;
 
  public:
   using Ptr = std::shared_ptr<Fiber>;
@@ -43,6 +45,8 @@ class Fiber : public std::enable_shared_from_this<Fiber> {
 
   uint64_t get_id() const { return _id; }
 
+  size_t get_stack_size() const { return _stack_size; }
+
   State get_state() const { return _state; }
 
  public:
@@ -74,7 +78,9 @@ class Fiber : public std::enable_shared_from_this<Fiber> {
   // 协程栈大小
   uint64_t _stack_size = 0;
   // 协程状态
-  State _state = READY;
+  std::atomic<State> _state{READY};
+  std::atomic<int> _owner{-1};
+  std::atomic<bool> _queued{false};
   // 协程上下文
   ucontext_t _ctx;
   // 协程栈地址

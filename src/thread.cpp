@@ -72,7 +72,7 @@ void *Thread::run(void *arg) {
   // 获取线程标识
   thread->_pid = get_thread_id();
   // 通过系统调用设置线程名，方便调试
-  pthread_setname_np(thread->_thread, thread->_name.substr(0, 15).c_str());
+  pthread_setname_np(pthread_self(), thread->_name.substr(0, 15).c_str());
 
   std::function<void()> cb;
   cb.swap(thread->_cb);

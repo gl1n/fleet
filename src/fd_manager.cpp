@@ -5,6 +5,8 @@
 #include <memory>
 
 #include "fd_manager.h"
+#include "hook.h"
+#include "iomanager.h"
 #include "mutex.h"
 
 namespace fleet {
@@ -15,34 +17,22 @@ FdManager &FdManager::Instance() {
 }
 
 FdCtx::FdCtx(int fd) : _fd(fd) {
-  if (_is_init) {
-    return;
+  struct stat statbuf {};
+  if (fstat(fd, &statbuf) < 0) return;
+  _is_socket = S_ISSOCK(statbuf.st_mode);
+  if (_is_socket) {
+    int flags = fcntl_p(fd, F_GETFL);
+    if (flags < 0 || fcntl_p(fd, F_SETFL, flags | O_NONBLOCK) < 0) return;
+    _user_nonblock = bool(flags & O_NONBLOCK);
+    _sys_nonblock = true;
   }
+  _is_init = true;
+}
 
-  struct stat fd_stat;
-  // 如果获取_fd状态时出错，则将this设置成未初始化
-  if (-1 == fstat(_fd, &fd_stat)) {
-    _is_init = false;
-    _is_socket = false;
-  } else {
-    _is_init = true;
-    // 通过以下API判断是否是socket
-    _is_socket = S_ISSOCK(fd_stat.st_mode);
-
-    // 如果是socket，设置成非阻塞
-    if (_is_socket) {
-      int flags = fcntl(_fd, F_GETFL, 0);
-      if (!(flags & O_NONBLOCK)) {
-        fcntl(_fd, F_SETFL, flags | O_NONBLOCK);
-      }
-      _sys_nonblock = true;  // 默认设置成非阻塞
-    } else {
-      _sys_nonblock = false;
-    }
-
-    _user_nonblock = false;
-    _is_close = false;
-  }
+void FdCtx::cancel_waits() {
+  std::lock_guard<std::mutex> lock(_wait_mutex);
+  _is_close = true;
+  if (_owner) _owner->del_and_trigger_all(_fd);
 }
 
 void FdCtx::set_timeout(int type, uint64_t v) {
@@ -70,7 +60,7 @@ FdCtx::Ptr FdManager::get_FdCtx(int fd) {
   auto it = _fdctxs.find(fd);
   // 存在fd
   if (it != _fdctxs.end()) {
-    return _fdctxs[fd];
+    return it->second;
   }
   // 不存在
   return nullptr;
@@ -80,17 +70,13 @@ FdCtx::Ptr FdManager::create_FdCtx(int fd) {
   if (fd == -1) {
     return nullptr;
   }
-  auto ctx = get_FdCtx(fd);
-  // 存在
-  if (ctx) {
-    return ctx;
-  }
-  // 不存在fd，创建一个
-  auto new_ctx =
-      std::shared_ptr<FdCtx>(new FdCtx(fd));  // 必须先创建再加锁。因为FdCtx构造函数调用了fcntl，fcntl又调用了get_FdCtx
   RWMutexType::WriteLock lock(_fdctxs_mutex);
-  _fdctxs[fd] = new_ctx;
-  return _fdctxs[fd];
+  auto it = _fdctxs.find(fd);
+  if (it != _fdctxs.end()) return it->second;
+  auto ctx = std::make_shared<FdCtx>(fd);
+  if (!ctx->is_init()) return nullptr;
+  _fdctxs.emplace(fd, ctx);
+  return ctx;
 }
 
 void FdManager::del_FdCtx(int fd) {

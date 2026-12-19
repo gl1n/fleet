@@ -1,13 +1,10 @@
 #pragma once
 
 #include <atomic>
-#include <cstddef>
+#include <deque>
 #include <functional>
-#include <list>
 #include <memory>
 #include <string>
-#include <unordered_map>
-#include <utility>
 #include <vector>
 
 #include "fiber.h"
@@ -18,96 +15,60 @@ namespace fleet {
 class Scheduler {
  public:
   using Ptr = std::shared_ptr<Scheduler>;
-  using MutexType = Mutex;  // 方便更换
+  using MutexType = Mutex;
   using thread_id_t = int;
 
-  Scheduler(size_t threads = 1, const std::string &name = "");
-
+  Scheduler(size_t threads = 1, const std::string &name = "", size_t stack_size = 0);
   virtual ~Scheduler();
 
-  const std::string &get_name() const { return _name; };
-
-  // 返回当前协程调度器
+  const std::string &get_name() const { return _name; }
   static Scheduler *s_get_this();
-
-  // 创建scheduler的线程
   virtual void start();
-
   void stop();
 
-  template <class FiberOrCb>
-  void schedule(const FiberOrCb &fc, thread_id_t thread_id = -1) {
-    auto ft = std::make_shared<Task>(fc);
-    if (ft->fiber || ft->cb) {
-      MutexType::Lock lock(_task_mutex);
-      _tasks.push_back(ft);
-    }
-    notify();
-  }
+  // 首次调度可以指定线程，挂起后固定在原工作线程恢复。
+  void schedule(Fiber::Ptr fiber, thread_id_t thread_id = -1);
+  void schedule(std::function<void()> cb, thread_id_t thread_id = -1);
 
  protected:
-  // 任务到来通知
-  virtual void notify();
-
-  // 协程调度函数
-  void run();
-
-  // 返回是否可以停止
   virtual bool stopping();
-
-  // 协程无任务可调度时执行idle协程
   virtual void idle();
+  virtual void on_worker_start() {}
+  virtual void poll_ready() {}
+  virtual void notify();
+  bool has_idle_threads() const { return _idle_thread_count > 0; }
+  // 同时等待本线程的任务通知和可选的 I/O 事件。
+  void wait_for_work(int io_fd, int timeout_ms);
 
-  // 是否有空闲线程
-  bool has_idle_threads() { return _idle_thread_count > 0; }
+  std::vector<int> _thread_ids;
+  std::string _name;
 
  private:
   struct Task {
-    using Ptr = std::shared_ptr<Task>;
-
-    // 协程
     Fiber::Ptr fiber;
-    // 函数
     std::function<void()> cb;
-    // 指定线程号
-    thread_id_t thread_id;
-
-    Task(const Fiber::Ptr &fb, thread_id_t ti = -1) : fiber(fb), thread_id(ti) {}
-
-    Task(const std::function<void()> &f, thread_id_t ti = -1) : cb(f), thread_id(ti) {}
-
-    Task() = default;
-
-    void reset() {
-      fiber = nullptr;
-      cb = nullptr;
-    }
   };
 
- private:
-  // 待执行的任务队列
-  std::list<Task::Ptr> _tasks;
-  // 是否自动停止(暂时不知道是什么作用)
-  bool _auto_stop = false;
-  // 工作线程数
-  std::atomic<size_t> _active_thread_count = {0};
-  // 空闲线程数
-  std::atomic<size_t> _idle_thread_count = {0};
-  // 任务锁
-  MutexType _task_mutex;
+  struct Worker {
+    Worker();
+    ~Worker();
+    void wake();
+    int signal;
+    std::atomic<int> tid{-1};
+    MutexType mutex;
+    std::deque<Task> queue;
+    Thread::Ptr thread;
+  };
 
- protected:
-  // 线程池
-  std::vector<Thread::Ptr> _threads;
-  // 调度器名称
-  std::string _name;
-  //
-  std::vector<int> _thread_ids;
-  // 线程数量
-  size_t _thread_count = 0;
-  // 是否正在停止，默认为true
-  bool _stopping = true;
-  // 启动或关闭时使用
+  void enqueue(Task task, thread_id_t thread_id);
+  void run(Worker &worker);
+  size_t _stack_size;
+  std::deque<Worker> _workers;
+  std::atomic<size_t> _next{0};
+  // 任务从入队到让出或结束都计数，避免 stop() 在出队与执行之间提前返回。
+  std::atomic<size_t> _outstanding{0};
+  std::atomic<size_t> _idle_thread_count{0};
+  std::atomic<bool> _stopping{true};
   MutexType _mutex;
 };
 }  // namespace fleet

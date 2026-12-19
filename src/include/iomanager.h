@@ -1,96 +1,63 @@
 #pragma once
 
-#include <sys/epoll.h>
-#include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
+#include "fd_manager.h"
 #include "scheduler.h"
 #include "timer.h"
-#include "mutex.h"
 
 namespace fleet {
 class IOManager : public Scheduler, public TimerManager {
  public:
   using Ptr = std::shared_ptr<IOManager>;
   using RWMutexType = RWMutex;
-  enum Event {
-    NONE = 0x0,  // 无事件
-    READ = 0x1,  // 读事件，对应EPOLLIN
-    WRITE = 0x4  // 写事件，对应EPOLLOUT
-  };
+  enum Event { NONE = 0, READ = 1, WRITE = 4 };
 
- private:
-  struct FdTask {
-    using Ptr = std::shared_ptr<FdTask>;
-    using MutexType = Mutex;
-    struct Task {
-      // 事件回调协程
-      Fiber::Ptr fiber;
-      // 事件回调函数
-      std::function<void()> cb;
-    };
+  IOManager(size_t threads = 1, const std::string &name = "", size_t stack_size = 0);
+  ~IOManager() override;
 
-    // 重置ctx
-    void reset_task(Task &task);
-    // 处理相应的event
-    void trigger_event(Event event);
-    // 返回事件对应的任务
-    Task &get_task(Event event);
-
-    // 读事件上下文
-    Task readCB;
-    // 写事件上下文
-    Task writeCB;
-    // 关注哪些事件
-    Event events = Event::NONE;
-    FdTask::MutexType mutex;
-  };
-
- public:
-  IOManager(size_t threads = 1, const std::string &name = "");
-
-  ~IOManager();
-
-  void start() override;
-
-  /**
-   * @return -1代表失败，0代表成功
-   */
   int add_event(int fd, Event event, const std::function<void()> &cb = nullptr);
-
-  // 删除注册的事件
-  /**
-   * @brief 删除事件
-   * @param trigger 是否执行回调
-   */
   bool del_event(int fd, Event event, bool trigger_task);
-
   bool del_and_trigger_all(int fd);
 
+  // Hook 使用的单次等待。返回 0 表示就绪，失败时设置 errno。
+  int wait_event(int fd, Event event, uint64_t timeout, const FdCtx::Ptr &ctx);
   static IOManager *s_get_this();
 
  protected:
-  // 唤醒idle
-  void notify() override;
-
+  void on_worker_start() override;
   bool stopping() override;
-
-  bool stopping(uint64_t &timeout);
-
   void idle() override;
-
+  void poll_ready() override;
   void on_timer_inserted_front() override;
 
  private:
-  int _epfd = 0;
-  int _notify_fds[2];  // 0是read end, 1是write end
-  std::atomic<size_t> _pending_event_count = {0};
+  struct Watch {
+    Fiber::Ptr fiber;
+    std::function<void()> callback;
+    bool waiting = false;
+    int error = 0;
+  };
+  using WatchPtr = std::shared_ptr<Watch>;
+  struct Slot {
+    WatchPtr read, write;
+    uint32_t generation = 0;
+    WatchPtr &watch(Event event) { return event == READ ? read : write; }
+    unsigned mask() const { return (read ? READ : NONE) | (write ? WRITE : NONE); }
+  };
 
-  RWMutexType _event_mutex;
-  std::unordered_map<int, FdTask::Ptr> _fd_contexts;
+  int subscribe(int fd, Event event, const WatchPtr &watch);
+  bool complete(int fd, unsigned events, int error, bool trigger, const WatchPtr &expected = {},
+                uint32_t generation = 0);
+  bool update(int fd, Slot &slot, unsigned mask);
+  int _epfd;
+  std::mutex _event_mutex;
+  std::unordered_map<int, Slot> _slots;
+  uint32_t _generation = 0;
+  std::mutex _dispatch_mutex;
 };
 }  // namespace fleet

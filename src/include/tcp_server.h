@@ -1,12 +1,14 @@
 #pragma once
 
 #include <netinet/tcp.h>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
-#include "iomanager.h"
 #include "address.h"
+#include "iomanager.h"
 #include "socket.h"
 #include "uncopyable.h"
 
@@ -53,12 +55,13 @@ class TCPServer : public std::enable_shared_from_this<TCPServer>, private Uncopy
 
   IOManager *_accept_worker;
   // 接收超时时间
-  uint64_t _recv_timeout;
+  std::atomic<uint64_t> _recv_timeout;
   // 服务器名称
   std::string _name = "fleet/1.0";
   // 服务器类型
   std::string _type = "tcp";
   // 是否在运行
-  bool _is_running = false;
+  std::atomic<bool> _is_running{false};
+  std::mutex _listeners_mutex;
 };
 }  // namespace fleet

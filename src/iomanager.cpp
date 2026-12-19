@@ -1,368 +1,181 @@
-#include <error.h>
-#include <fcntl.h>
+#include "iomanager.h"
+
 #include <sys/epoll.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
-#include <cstdint>
-#include <cstring>
-#include <functional>
-#include <memory>
-#include <stdexcept>
-#include <vector>
+#include <climits>
+#include <system_error>
+#include <utility>
 
-#include "fiber.h"
-#include "scheduler.h"
-#include "fd_manager.h"
 #include "hook.h"
-#include "iomanager.h"
-#include "log.h"
-#include "macro.h"
 
 namespace fleet {
-
-IOManager::IOManager(size_t threads, const std::string &name) : Scheduler(threads, name) {
-  _epfd = epoll_create(1000);
-  ASSERT(_epfd > 0);
-
-  set_hook_enable(true);  // 主线程要早点开，让后面的pipe hook
-
-  int ret = pipe(_notify_fds);
-  ASSERT(ret == 0);
-
-  epoll_event epev;
-  epev.events = EPOLLIN | EPOLLET;  // 监听读事件，边缘触发
-  epev.data.fd = _notify_fds[0];    // 让epoll监听管道的可读事件
-
-  // 设置成非阻塞
-  ret = fcntl(_notify_fds[0], F_SETFL, O_NONBLOCK);
-  ASSERT(ret != -1);
-
-  // 加入监听
-  ret = epoll_ctl(_epfd, EPOLL_CTL_ADD, _notify_fds[0], &epev);
-  ASSERT(ret == 0);
-
-  start();  // Scheduler继承来的方法，开辟线程池处理任务队列
+IOManager::IOManager(size_t threads, const std::string &name, size_t stack_size)
+    : Scheduler(threads, name, stack_size), _epfd(epoll_create1(EPOLL_CLOEXEC)) {
+  if (_epfd < 0) throw std::system_error(errno, std::generic_category(), "epoll_create1");
+  start();
 }
 
 IOManager::~IOManager() {
   stop();
   close(_epfd);
-  close(_notify_fds[0]);
-  close(_notify_fds[1]);
 }
-int IOManager::add_event(int fd, Event event, const std::function<void()> &cb) {
-  // 判断是否fd有对应的FdContext
-  _event_mutex.wrlock();
-  auto it = _fd_contexts.find(fd);
-  if (it == _fd_contexts.end()) {
-    _fd_contexts[fd] = std::make_shared<FdTask>();
-  }
-  _event_mutex.unlock();
 
-  FdTask::Ptr fd_ctx = _fd_contexts[fd];
-  FdTask::MutexType::Lock lock(fd_ctx->mutex);
-  // 不能重复加入相同的事件
-  if (UNLIKELY(fd_ctx->events & event)) {
-    ErrorL << "事件重复! "
-           << "fd=" << fd << " fd_ctx->events=" << fd_ctx->events << " event=" << event;
-    ASSERT(!(fd_ctx->events & event));
-  }
-  // 判断op
-  int op = fd_ctx->events ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
-  epoll_event epev;
-  epev.events = EPOLLET | fd_ctx->events | event;
-  epev.data.fd = fd;
-  int rt = epoll_ctl(_epfd, op, fd, &epev);
-  if (rt) {
-    ErrorL << "epoll_ctl(" << _epfd << ", " << op << ", " << fd << ", " << static_cast<int>(epev.events) << "): " << rt
-           << " (" << errno << ") (" << strerror(errno) << ") fd_ctx->events=" << fd_ctx->events;
+IOManager *IOManager::s_get_this() { return dynamic_cast<IOManager *>(Scheduler::s_get_this()); }
+void IOManager::on_worker_start() { set_hook_enable(true); }
+
+// 调用者持有 _event_mutex。每次修改监听集合都换一代，丢弃内核已返回的旧事件。
+bool IOManager::update(int fd, Slot &slot, unsigned mask) {
+  int op = !mask ? EPOLL_CTL_DEL : (slot.mask() ? EPOLL_CTL_MOD : EPOLL_CTL_ADD);
+  if (++_generation == 0) ++_generation;
+  epoll_event ev{};
+  ev.events = EPOLLET | mask;
+  ev.data.u64 = (uint64_t(_generation) << 32) | uint32_t(fd);
+  if (epoll_ctl(_epfd, op, fd, &ev) < 0) return false;
+  slot.generation = _generation;
+  return true;
+}
+
+int IOManager::subscribe(int fd, Event event, const WatchPtr &watch) {
+  if (event != READ && event != WRITE) {
+    errno = EINVAL;
     return -1;
   }
-
-  ++_pending_event_count;  // 带触发的IO事件数+1
-
-  // 更新
-  fd_ctx->events = static_cast<Event>(fd_ctx->events | event);
-
-  FdTask::Task &task = fd_ctx->get_task(event);
-  if (cb) {
-    // 有cb则回调是cb
-    task.cb = cb;
-  } else {
-    // 没有cb则回调是此协程(yield_to_hold之后等待IO事件重新执行？)
-    task.fiber = Fiber::s_get_this();
-    ASSERT(task.fiber->get_state() == Fiber::RUNNING);  // 当前的状态应该是RUNNING
+  std::lock_guard<std::mutex> lock(_event_mutex);
+  auto &slot = _slots[fd];
+  if (slot.watch(event)) {
+    errno = EEXIST;
+    return -1;
   }
+  if (!update(fd, slot, slot.mask() | event)) {
+    if (!slot.mask()) _slots.erase(fd);
+    return -1;
+  }
+  slot.watch(event) = watch;
   return 0;
 }
 
+int IOManager::add_event(int fd, Event event, const std::function<void()> &cb) {
+  auto watch = std::make_shared<Watch>();
+  if (cb) {
+    watch->callback = cb;
+  } else {
+    if (s_get_this() != this) {
+      errno = EINVAL;
+      return -1;
+    }
+    watch->fiber = Fiber::s_get_this();
+  }
+  return subscribe(fd, event, watch);
+}
+
+int IOManager::wait_event(int fd, Event event, uint64_t timeout, const FdCtx::Ptr &ctx) {
+  if (!ctx || ctx->_fd != fd || s_get_this() != this) {
+    errno = EINVAL;
+    return -1;
+  }
+  auto watch = std::make_shared<Watch>();
+  watch->waiting = true;
+  watch->fiber = Fiber::s_get_this();
+  {
+    std::lock_guard<std::mutex> lock(ctx->_wait_mutex);
+    if (ctx->is_close() || (ctx->_owner && ctx->_owner != this)) {
+      errno = ctx->is_close() ? EBADF : EBUSY;
+      return -1;
+    }
+    if (subscribe(fd, event, watch) < 0) return -1;
+    ctx->_owner = this;
+    ++ctx->_waiters;
+  }
+  Timer::Ptr timer;
+  if (timeout != UINT64_MAX) {
+    // 回调可能已离开定时器队列。只允许它完成自己的那一次等待。
+    timer = add_timer(timeout, [this, fd, event, watch] { complete(fd, event, ETIMEDOUT, true, watch); });
+  }
+  Fiber::yield_to_hold();
+  if (timer) timer->cancel();
+  {
+    std::lock_guard<std::mutex> lock(ctx->_wait_mutex);
+    if (--ctx->_waiters == 0) ctx->_owner = nullptr;
+  }
+  if (!watch->error && !ctx->is_close()) return 0;
+  errno = watch->error ? watch->error : EBADF;
+  return -1;
+}
+
+// 从槽位移除是唯一的完成点。就绪、超时、关闭、显式取消都必须先取得该槽位。
+bool IOManager::complete(int fd, unsigned events, int error, bool trigger, const WatchPtr &expected,
+                         uint32_t generation) {
+  WatchPtr ready[2];
+  std::lock_guard<std::mutex> lock(_event_mutex);
+  auto it = _slots.find(fd);
+  if (it == _slots.end()) return false;
+  auto &slot = it->second;
+  if (generation && generation != slot.generation) return false;
+  if (expected && slot.watch(static_cast<Event>(events)) != expected) return false;
+
+  unsigned mask = slot.mask();
+  if (!(events & mask)) return false;
+  unsigned remaining = mask & ~events;
+  if (!update(fd, slot, remaining)) {
+    if (errno != EBADF && errno != ENOENT) return false;
+    error = EBADF;
+    remaining = NONE;
+  }
+  if (!(remaining & READ)) ready[0] = std::move(slot.read);
+  if (!(remaining & WRITE)) ready[1] = std::move(slot.write);
+  if (!remaining) _slots.erase(it);
+
+  for (auto &watch : ready) {
+    // trigger 只控制显式注册的回调。Hook 内部挂起的调用必须返回取消结果。
+    if (!watch || (!trigger && !watch->waiting)) continue;
+    watch->error = error;
+    if (watch->fiber)
+      schedule(std::move(watch->fiber));
+    else
+      schedule(std::move(watch->callback));
+  }
+  return true;
+}
+
 bool IOManager::del_event(int fd, Event event, bool trigger_task) {
-  {
-    RWMutexType::ReadLock lock(_event_mutex);
-    auto it = _fd_contexts.find(fd);
-    if (it == _fd_contexts.end()) {
-      // 不存在该fd对应的事件
-      return false;
-    }
-  }
-  // 存在
-  FdTask::Ptr fd_ctx = _fd_contexts[fd];
-
-  FdTask::MutexType::Lock lock(fd_ctx->mutex);
-  // fd没有对应的事件
-  if (UNLIKELY(!(event & fd_ctx->events))) {
-    return false;
-  }
-  // 清除event
-  Event new_events = static_cast<Event>(fd_ctx->events & ~event);
-  // 判断op
-  int op = new_events ? EPOLL_CTL_MOD : EPOLL_CTL_DEL;
-  epoll_event epev;
-  epev.events = EPOLLET | new_events;
-
-  int rt = epoll_ctl(_epfd, op, fd, &epev);
-  if (rt) {
-    ErrorL << "epoll_ctl(" << _epfd << ", " << op << ", " << fd << ", " << static_cast<int>(epev.events) << "): " << rt
-           << " (" << errno << ") (" << strerror(errno) << ") fd_ctx->events=" << fd_ctx->events;
-    return false;
-  }
-
-  if (!trigger_task) {
-    // 更新
-    fd_ctx->events = new_events;
-    auto &task = fd_ctx->get_task(event);
-    fd_ctx->reset_task(task);
-  } else {
-    // trigger_event里不仅更新task，还将回调放入Scheduler中
-    fd_ctx->trigger_event(event);
-  }
-  if (!new_events) {
-    RWMutexType::WriteLock lock(_event_mutex);
-    _fd_contexts.erase(fd);
-  }
-  // 待触发事件-1
-  --_pending_event_count;
-
-  return true;
-}
-bool IOManager::del_and_trigger_all(int fd) {
-  {
-    RWMutexType::ReadLock lock(_event_mutex);
-    auto it = _fd_contexts.find(fd);
-    if (it == _fd_contexts.end()) {
-      // 不存在该fd对应的事件
-      return false;
-    }
-  }
-  // 存在
-  FdTask::Ptr fd_ctx = _fd_contexts[fd];
-
-  FdTask::MutexType::Lock lock(fd_ctx->mutex);
-  // 没有任何事件
-  if (!fd_ctx->events) {
-    return false;
-  }
-
-  // 删除全部事件
-  int op = EPOLL_CTL_DEL;
-  epoll_event epev;
-  epev.events = 0;
-  int rt = epoll_ctl(_epfd, op, fd, &epev);
-  if (rt) {
-    ErrorL << "epoll_ctl(" << _epfd << ", " << op << ", " << fd << ", " << static_cast<int>(epev.events) << "): " << rt
-           << " (" << errno << ") (" << strerror(errno) << ") fd_ctx->events=" << fd_ctx->events;
-    return false;
-  }
-
-  // 触发全部已注册事件
-  if (fd_ctx->events & Event::READ) {
-    fd_ctx->trigger_event(Event::READ);
-    --_pending_event_count;
-  }
-  if (fd_ctx->events & Event::WRITE) {
-    fd_ctx->trigger_event(Event::WRITE);
-    --_pending_event_count;
-  }
-  {
-    RWMutexType::WriteLock lock(_event_mutex);
-    _fd_contexts.erase(fd);
-  }
-
-  ASSERT(fd_ctx->events == 0);
-  return true;
-}
-IOManager *IOManager::s_get_this() { return dynamic_cast<IOManager *>(Scheduler::s_get_this()); }
-
-void IOManager::FdTask::trigger_event(Event event) {
-  ASSERT(this->events & event);
-  this->events = static_cast<Event>(events & ~event);
-  Task &task = get_task(event);
-  if (task.cb) {
-    Scheduler::s_get_this()->schedule(task.cb);
-  } else {
-    Scheduler::s_get_this()->schedule(task.fiber);
-  }
-  reset_task(task);
+  bool removed = complete(fd, event, ECANCELED, trigger_task);
+  if (removed && !trigger_task && Scheduler::stopping()) notify();
+  return removed;
 }
 
-IOManager::FdTask::Task &IOManager::FdTask::get_task(Event event) {
-  switch (event) {
-    case IOManager::READ:
-      return readCB;
-    case IOManager::WRITE:
-      return writeCB;
-    default:
-      ASSERT2(false, "get_task");
-  }
-  throw std::invalid_argument("get_task invalid event");
-}
-void IOManager::FdTask::reset_task(Task &task) {
-  task.cb = nullptr;
-  task.fiber = nullptr;
-}
-
-void IOManager::start() {
-  MutexType::Lock lock(_mutex);
-  if (!_stopping) {  // 未启动前应该是默认为true
-    return;
-  }
-  _stopping = false;  // 启动后为false，当调用stop()方法时又变为true
-
-  for (size_t i = 0; i < _thread_count; ++i) {
-    auto th = std::make_shared<Thread>(
-        [this]() {
-          set_hook_enable(true);
-          Scheduler::run();
-        },
-        _name + "_" + std::to_string(i));  // 设置线程名，好调试
-    _threads.push_back(th);
-    _thread_ids.push_back(th->get_id());  // 记录线程id
-  }
-}
-
-void IOManager::notify() {
-  DebugL << "notify";
-  int rt = ::write(_notify_fds[1], "1", 1);
-  ASSERT(rt == 1);
-}
+bool IOManager::del_and_trigger_all(int fd) { return complete(fd, READ | WRITE, ECANCELED, true); }
 
 bool IOManager::stopping() {
-  uint64_t timeout = 0;
-  return stopping(timeout);
-}
-
-bool IOManager::stopping(uint64_t &timeout) {
-  timeout = get_next_timer();
-  return timeout == UINT64_MAX && _pending_event_count == 0 && Scheduler::stopping();
+  if (!Scheduler::stopping()) return false;
+  // 过期定时器取出后、任务入队前不能停止。
+  std::lock_guard<std::mutex> dispatch(_dispatch_mutex);
+  std::lock_guard<std::mutex> events(_event_mutex);
+  return _slots.empty() && !has_timer() && Scheduler::stopping();
 }
 
 void IOManager::idle() {
-  DebugL << "idle";
+  auto delay = get_next_timer();
+  int timeout = delay == UINT64_MAX ? -1 : static_cast<int>(std::min<uint64_t>(delay, INT_MAX));
+  wait_for_work(_epfd, timeout);
+  poll_ready();
+}
 
-  constexpr uint64_t MAX_EVENTS = 256;
-
-  epoll_event events[MAX_EVENTS];
-
-  while (true) {
-    // 获取下一个定时器的超时时间，顺便判断调度器是否停止
-    uint64_t next_timeout = 0;
-    if (UNLIKELY(stopping(next_timeout))) {
-      DebugL << "name = " << get_name() << "idle stopping exit";
-      break;
-    }
-    // 阻塞在epoll_wait上，等待事件发生
-    constexpr uint64_t MAX_TIMEOUT = 5000;
-    int ret = 0;
-    while (true) {
-      if (next_timeout == UINT64_MAX) {
-        // 没有定时器了
-        next_timeout = MAX_TIMEOUT;
-      } else {
-        // 有定时器
-        next_timeout = std::min(next_timeout, MAX_TIMEOUT);
-      }
-      ret = epoll_wait(_epfd, events, MAX_EVENTS, next_timeout);
-      if (ret < 0 && errno == EINTR) {
-        // 被中断
-        continue;
-      } else {
-        // 超时
-        break;
-      }
-    }
-
-    // 收集所有已超时的定时器，执行回调
-    auto cbs = list_expired_cb();
-    for (auto const &cb : cbs) {
-      schedule(cb);
-    }
-
-    // 遍历所有发生的事件
-    for (int i = 0; i < ret; i++) {
-      epoll_event &epev = events[i];
-      if (epev.data.fd == _notify_fds[0]) {
-        // 通知事件
-        static char dump[16];
-        int err = 0;
-        do {
-          if (read(_notify_fds[0], dump, sizeof(dump)) > 0) {
-            continue;
-          }
-          err = errno;
-        } while (err != EAGAIN);
-      } else {
-        auto fd_ctx = _fd_contexts[epev.data.fd];
-        FdTask::MutexType::Lock lock(fd_ctx->mutex);
-
-        // 出现错误要触发读写事件
-        if (epev.events & (EPOLLERR | EPOLLHUP)) {
-          epev.events |= (EPOLLIN | EPOLLOUT) & fd_ctx->events;  // 触发fd_ctx的读写事件（如果有的话）
-        }
-        // 将epev的events转成Event
-        int real_events = Event::NONE;
-        if (epev.events & EPOLLIN) {
-          real_events |= Event::READ;
-        }
-        if (epev.events & EPOLLOUT) {
-          real_events |= Event::WRITE;
-        }
-
-        if ((fd_ctx->events & real_events) == Event::NONE) {
-          // 关注的事件和发生的事件没有交集
-          continue;
-        }
-
-        // 删除已经发生，重新注册未发生的事件
-        int left_events = (fd_ctx->events & ~real_events);
-        int op = left_events ? EPOLL_CTL_MOD : EPOLL_CTL_DEL;
-        epev.events = EPOLLET | left_events;
-
-        int ret2 = epoll_ctl(_epfd, op, epev.data.fd, &epev);
-        if (ret2) {
-          ErrorL << "epoll_ctl(" << _epfd << ", " << op << ", " << static_cast<int>(epev.data.fd) << ", "
-                 << static_cast<int>(epev.events) << "): " << ret2 << " (" << errno << ") (" << strerror(errno)
-                 << ") fd_ctx->events=" << fd_ctx->events;
-          continue;
-        }
-
-        if (real_events & Event::READ) {
-          fd_ctx->trigger_event(Event::READ);
-          --_pending_event_count;
-        }
-        if (real_events & Event::WRITE) {
-          fd_ctx->trigger_event(Event::WRITE);
-          --_pending_event_count;
-        }
-      }
-    }
-    // idle协程yield，让其他任务能够执行
-    Fiber::yield_to_hold();
+void IOManager::poll_ready() {
+  // 多个线程可能同时观察到 epoll 可读，只需一个线程分发本批事件。
+  std::unique_lock<std::mutex> dispatch(_dispatch_mutex, std::try_to_lock);
+  if (!dispatch) return;
+  epoll_event events[64];
+  int n = epoll_wait(_epfd, events, 64, 0);
+  for (int i = 0; i < n; ++i) {
+    auto &ev = events[i];
+    unsigned mask = ev.events & (EPOLLIN | EPOLLOUT);
+    if (ev.events & (EPOLLERR | EPOLLHUP)) mask |= READ | WRITE;
+    complete(static_cast<int>(uint32_t(ev.data.u64)), mask, 0, true, {}, ev.data.u64 >> 32);
   }
-}
-void IOManager::on_timer_inserted_front() {
-  // 有比之前更快的定时器出现，需要重新epoll_wait()
-  notify();
+  for (auto &cb : list_expired_cb()) schedule(std::move(cb));
 }
 
+void IOManager::on_timer_inserted_front() { notify(); }
 }  // namespace fleet

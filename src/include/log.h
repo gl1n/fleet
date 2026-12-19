@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sys/time.h>
+#include <atomic>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
@@ -118,7 +119,7 @@ class AsyncWriter {
   Mutex _mtx;
   Semaphore _sem;
   List<std::pair<LogEvent::Ptr, Logger *>> _pending;
-  bool _exit;
+  std::atomic<bool> _exit;
   std::shared_ptr<Thread> _thread;
 };
 

@@ -1,110 +1,55 @@
-#include <cstdint>
-#include <functional>
-#include <memory>
-#include <vector>
-
 #include "timer.h"
+
+#include <utility>
 #include "utils.h"
 
 namespace fleet {
 Timer::Timer(uint64_t period, std::function<void()> cb, bool repeat, TimerManager *manager)
-    : _repeat(repeat), _period(period), _cb(cb), _manager(manager) {
-  _next = _period + get_elapsed_ms();
-}
-
-Timer::Timer(uint64_t next) : _next(next) {}
+    : _repeat(repeat), _period(period), _next(get_elapsed_ms() + period), _cb(std::move(cb)), _manager(manager) {}
 
 bool Timer::cancel() {
-  // 加锁
   TimerManager::RWMutexType::WriteLock lock(_manager->_timer_list_mutex);
-  if (_cb) {
-    _cb = nullptr;
-    auto it = _manager->_timers.find(shared_from_this());
-    if (it != _manager->_timers.end()) {
-      _manager->_timers.erase(it);
-      return true;
-    }
-  }
-  return false;
-}
-
-bool Timer::refresh() {
-  TimerManager::RWMutexType::WriteLock lock(_manager->_timer_list_mutex);
-  if (!_cb) {
-    // 没有回调直接返回
-    return false;
-  }
-  auto it = _manager->_timers.find(shared_from_this());
-  if (it == _manager->_timers.end()) {
-    return false;
-  }
-  // 删掉后重新插入才能保证_timers有序
-  _manager->_timers.erase(it);
-  _next = _period + get_elapsed_ms();
-  _manager->_timers.insert(shared_from_this());
+  auto &queue = _manager->_timers;
+  auto it = queue.find({_next, _sequence});
+  if (it == queue.end()) return false;
+  bool first = it == queue.begin();
+  queue.erase(it);
+  auto release = std::move(_cb);
+  lock.unlock();
+  if (first) _manager->on_timer_inserted_front();
   return true;
 }
 
-bool Timer::reset(uint64_t period, bool from_now) {
-  if (period == _period && !from_now) {
-    // 不需要处理
-    return true;
-  }
+bool Timer::refresh() { return reschedule(0, true, true); }
 
+bool Timer::reset(uint64_t period, bool from_now) { return reschedule(period, from_now, false); }
+
+bool Timer::reschedule(uint64_t period, bool from_now, bool keep_period) {
   TimerManager::RWMutexType::WriteLock lock(_manager->_timer_list_mutex);
-  if (!_cb) {
-    // 没有cb也不用处理
-    return false;
-  }
-  auto it = _manager->_timers.find(shared_from_this());
-  if (it == _manager->_timers.end()) {
-    // 找不到对应的Timer，直接return
-    return false;
-  }
-
-  _manager->_timers.erase(it);
-  // 修改周期
-  if (from_now) {
-    // from_now 会修改起始时间
-    _period = period;
-    _next = get_elapsed_ms() + _period;
-  } else {
-    // !from_now则不会
-    _next += period - _period;
-    _period = period;
-  }
-  // 重新放回去
+  if (!_manager->_timers.erase({_next, _sequence})) return false;
+  auto start = from_now ? get_elapsed_ms() : _next - _period;
+  if (!keep_period) _period = period;
+  _next = start + _period;
   _manager->add_timer(shared_from_this(), lock);
   return true;
 }
 
-TimerManager::TimerManager() {}
-
-TimerManager::~TimerManager() {}
+TimerManager::TimerManager() = default;
+TimerManager::~TimerManager() = default;
 
 Timer::Ptr TimerManager::add_timer(uint64_t ms, std::function<void()> cb, bool repeat) {
-  Timer::Ptr timer(new Timer(ms, cb, repeat, this));
-
+  Timer::Ptr timer(new Timer(ms, std::move(cb), repeat, this));
   RWMutexType::WriteLock lock(_timer_list_mutex);
-  // 传lock进去是为了提前释放_mutex，减少加锁时间
   add_timer(timer, lock);
   return timer;
 }
 
-// private方法
 void TimerManager::add_timer(Timer::Ptr timer, RWMutexType::WriteLock &lock) {
-  // 插入Timer
-  auto it = _timers.insert(timer).first;  // .first是指向插入的元素的迭代器
-  bool at_front = (it == _timers.begin()) && !_tickled;
-
-  // 这时候已经可以解锁了
+  bool earlier = _timers.empty() || timer->_next < _timers.begin()->first.first;
+  timer->_sequence = ++_sequence;
+  _timers.emplace(std::make_pair(timer->_next, timer->_sequence), timer);
   lock.unlock();
-
-  if (at_front) {
-    _tickled = true;
-    // 触发回调
-    on_timer_inserted_front();
-  }
+  if (earlier) on_timer_inserted_front();
 }
 
 Timer::Ptr TimerManager::add_condition_timer(uint64_t ms, std::function<void()> cb, std::weak_ptr<void> weak_cond,
@@ -122,55 +67,31 @@ Timer::Ptr TimerManager::add_condition_timer(uint64_t ms, std::function<void()> 
 
 uint64_t TimerManager::get_next_timer() {
   RWMutexType::ReadLock lock(_timer_list_mutex);
-  _tickled = false;
-  if (_timers.empty()) {
-    return UINT64_MAX;
-  }
-
-  const Timer::Ptr &next = *_timers.begin();
-  auto now_ms = get_elapsed_ms();
-  if (now_ms >= next->_next) {
-    return 0;  // 有定时器到期了
-  } else {
-    return next->_next - now_ms;  // 返回最早的到期时间
-  }
+  if (_timers.empty()) return UINT64_MAX;
+  auto deadline = _timers.begin()->first.first;
+  auto now = get_elapsed_ms();
+  return deadline > now ? deadline - now : 0;
 }
 
 std::vector<std::function<void()>> TimerManager::list_expired_cb() {
-  auto now_ms = get_elapsed_ms();
+  std::vector<std::function<void()>> callbacks;
   RWMutexType::WriteLock lock(_timer_list_mutex);
-  // 没有Timer
-  if (_timers.empty()) {
-    return {};
-  }
-  // 没有超时的
-  if ((*_timers.begin())->_next > now_ms) {
-    return {};
-  }
-
-  Timer::Ptr now_timer(new Timer(now_ms));
-  // 获取指向第一个大于等于now_timer的迭代器
-  auto first_greater = _timers.lower_bound(now_timer);
-  // 获取指向第一个大于now_timer的迭代器
-  while (first_greater != _timers.end() && (*first_greater)->_next == now_ms) {
-    first_greater++;
-  }
-
-  std::vector<std::function<void()>> cbs;
-  for (auto it = _timers.begin(); it != first_greater;) {
-    auto timer = (*it);
-    // 将cb放入cbs
-    cbs.push_back(timer->_cb);
-    // 删除过期Timer
-    it = _timers.erase(it);  // 返回值是被删除的下一个
+  auto now = get_elapsed_ms();
+  // 记录本轮边界，零间隔的循环定时器也只能触发一次。
+  const auto limit = std::make_pair(now, _sequence);
+  while (!_timers.empty() && _timers.begin()->first <= limit) {
+    auto timer = _timers.begin()->second;
+    _timers.erase(_timers.begin());
     if (timer->_repeat) {
-      // 将更新后的Timer重新插入
-      timer->_next = now_ms + timer->_period;
-      _timers.insert(timer);
+      callbacks.push_back(timer->_cb);
+      timer->_next = now + timer->_period;
+      timer->_sequence = ++_sequence;
+      _timers.emplace(std::make_pair(timer->_next, timer->_sequence), timer);
+    } else {
+      callbacks.push_back(std::move(timer->_cb));
     }
   }
-
-  return cbs;
+  return callbacks;
 }
 
 bool TimerManager::has_timer() {

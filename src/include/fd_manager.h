@@ -1,20 +1,22 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
-#include <type_traits>
+#include <mutex>
 #include <unordered_map>
 
 #include "mutex.h"
 
 namespace fleet {
+class IOManager;
 class FdCtx : public std::enable_shared_from_this<FdCtx> {
  public:
   using Ptr = std::shared_ptr<FdCtx>;
 
   FdCtx(int fd);
 
-  ~FdCtx() {}
+  void cancel_waits();
 
   bool is_init() const { return _is_init; }
 
@@ -33,15 +35,20 @@ class FdCtx : public std::enable_shared_from_this<FdCtx> {
   void set_timeout(int type, uint64_t v);
 
  private:
+  friend class IOManager;
+  // 从注册到协程恢复期间，跨线程 close 可以找到负责唤醒的 IOManager。
+  std::mutex _wait_mutex;
+  IOManager *_owner = nullptr;
+  unsigned _waiters = 0;
   bool _is_init = false;
   bool _is_socket = false;
-  bool _is_close = false;
+  std::atomic<bool> _is_close{false};
 
-  bool _user_nonblock = false;
-  bool _sys_nonblock = false;
+  std::atomic<bool> _user_nonblock{false};
+  std::atomic<bool> _sys_nonblock{false};
 
-  uint64_t _recv_timeout = UINT64_MAX;  // 默认的timeout是无穷
-  uint64_t _send_timeout = UINT64_MAX;  // 默认的timeout是无穷
+  std::atomic<uint64_t> _recv_timeout{UINT64_MAX};  // 默认的timeout是无穷
+  std::atomic<uint64_t> _send_timeout{UINT64_MAX};  // 默认的timeout是无穷
 
   int _fd;
 };

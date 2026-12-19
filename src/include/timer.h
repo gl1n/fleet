@@ -2,8 +2,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
-#include <set>
 #include <vector>
 
 #include "mutex.h"
@@ -30,20 +30,14 @@ class Timer : public std::enable_shared_from_this<Timer> {
  private:
   Timer(uint64_t period, std::function<void()> cb, bool repeat, TimerManager *manager);
 
-  // 创建用于比较的Timer
-  Timer(uint64_t next);
+  bool reschedule(uint64_t period, bool from_now, bool keep_period);
 
- private:
-  struct Comparator {
-    bool operator()(Timer::Ptr const &lhs, Timer::Ptr const &rhs) { return lhs->_next < rhs->_next; }
-  };
-
- private:
   bool _repeat = false;
   // 执行周期
   uint64_t _period = 0;
   // 绝对执行时间
   uint64_t _next = 0;
+  uint64_t _sequence = 0;
   // 回调函数
   std::function<void()> _cb;
   // 定时器管理器
@@ -79,10 +73,8 @@ class TimerManager {
 
  private:
   RWMutexType _timer_list_mutex;
-  // 定时器集合
-  std::set<Timer::Ptr, Timer::Comparator> _timers;
-
-  // 当有Timer插到最前面时，置为true
-  bool _tickled = false;
+  // 同一毫秒到期时按登记顺序取出，取消只影响自己的记录。
+  std::map<std::pair<uint64_t, uint64_t>, Timer::Ptr> _timers;
+  uint64_t _sequence = 0;
 };
 }  // namespace fleet

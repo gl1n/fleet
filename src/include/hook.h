@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <unistd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
@@ -79,8 +80,7 @@ extern close_type close_p;
 typedef int (*fcntl_type)(int fd, int cmd, ...);
 extern fcntl_type fcntl_p;
 
-// 不用这个了
-typedef int (*ioctl_type)(int fd, int request, ... /* arg */);
+typedef int (*ioctl_type)(int fd, unsigned long request, ... /* arg */);
 extern ioctl_type ioctl_p;
 
 typedef int (*getsockopt_type)(int socket, int level, int option_name, void *option_value, socklen_t *option_len);

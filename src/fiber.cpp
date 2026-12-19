@@ -15,7 +15,7 @@
 namespace fleet {
 
 // 全局静态变量，默认协程栈大小
-static uint64_t FIBER_STACK_SIZE = 128 * 1024;
+static constexpr uint64_t FIBER_STACK_SIZE = 128 * 1024;
 // 全局静态变量，用于生成协程id
 static std::atomic<uint64_t> s_fiber_id{0};
 // 全局静态变量，用于统计当前协程数
@@ -29,13 +29,13 @@ static thread_local Fiber::Ptr t_origin_fiber = nullptr;
 /**
  * @brief malloc栈内存分配器
  */
-class MallocStackAllocatorr {
+class MallocStackAllocator {
  public:
   static void *Alloc(size_t size) { return malloc(size); }
   static void Dealloc(void *vp, size_t size) { free(vp); }
 };
 
-using StackAllocator = MallocStackAllocatorr;
+using StackAllocator = MallocStackAllocator;
 
 Fiber::Fiber() {
   _state = RUNNING;
@@ -55,9 +55,10 @@ Fiber::Fiber(std::function<void()> &&cb, size_t stack_size, bool run_in_schduler
     : _cb(std::move(cb)), _run_in_scheduler(run_in_schduler) {
   s_get_this();        // 如果没有主协程，创建之
   _id = ++s_fiber_id;  // 要在主协程创建之后取id
-  s_fiber_count++;
-  _stack_size = _stack_size ? _stack_size : FIBER_STACK_SIZE;
-  _stack = StackAllocator ::Alloc(_stack_size);
+  _stack_size = stack_size ? stack_size : FIBER_STACK_SIZE;
+  _stack = StackAllocator::Alloc(_stack_size);
+  if (!_stack) throw std::bad_alloc();
+  ++s_fiber_count;
 
   if (getcontext(&_ctx) == -1) {
     ASSERT2(false, getcontext);
@@ -76,7 +77,7 @@ Fiber::~Fiber() {
   // 子协程
   if (_stack) {
     if (!(_state == TERMINATED || _state == EXCEPT || _state == INIT)) {
-      ErrorL << _state << " " << get_id();
+      ErrorL << get_state() << " " << get_id();
     }
     // ASSERT(_state == TERMINATED || _state == EXCEPT || _state == INIT);
     StackAllocator::Dealloc(_stack, _stack_size);
@@ -96,6 +97,8 @@ void Fiber::reuse(std::function<void()> &&cb) {
   ASSERT(_stack);
   ASSERT(_state == TERMINATED || _state == EXCEPT || _state == INIT);
 
+  _owner = -1;
+  _id = ++s_fiber_id;
   _cb = std::move(cb);
 
   if (getcontext(&_ctx) == -1) {
@@ -142,7 +145,7 @@ Fiber::Ptr Fiber::s_get_this() {
 }
 
 void Fiber::yield_to_hold() {
-  Fiber::Ptr cur = s_get_this();
+  auto *cur = t_running_fiber;
 
   ASSERT(cur->_state == RUNNING);
   cur->_state = HOLD;
@@ -150,7 +153,7 @@ void Fiber::yield_to_hold() {
 }
 
 void Fiber::yield_to_ready() {
-  Fiber::Ptr cur = s_get_this();
+  auto *cur = t_running_fiber;
   ASSERT(cur->_state == RUNNING);
   cur->_state = READY;
   cur->yield();
@@ -175,11 +178,11 @@ void Fiber::main_func() {
     cur->_state = EXCEPT;
     ErrorL << "Fiber Exception: " << ex.what() << " fiber id = " << cur->get_id();
     ErrorL << backtrace_to_string();
-  } /* catch (...) {
-     cur->_state = EXCEPT;
-     ErrorL << "Fiber Exception: " << " fiber id = " << cur->get_id();
-     ErrorL << backtrace_to_string();
-   }*/
+  } catch (...) {
+    cur->_state = EXCEPT;
+    ErrorL << "Unknown fiber exception, fiber id = " << cur->get_id();
+  }
+  cur->_cb = nullptr;
   cur->yield();
 
   ASSERT2(false, "never reach");

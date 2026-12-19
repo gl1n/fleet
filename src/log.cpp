@@ -50,7 +50,9 @@ void Logger::set_level(LogLevel level) { _level = level; }
 
 /*******************LogEvent*******************/
 LogEvent::LogEvent(LogLevel level, const char *file, const char *function, int line)
-    : _level(level), _file(strrchr(file, '/') + 1), _function(function), _line(line) {
+    : _level(level), _file(file), _function(function), _line(line) {
+  auto slash = _file.find_last_of('/');
+  if (slash != std::string::npos) _file.erase(0, slash + 1);
   gettimeofday(&_tv, nullptr);  // 获取时间，精确到毫秒
   _thread_id = get_thread_id();
   _fiber_id = fleet::Fiber::get_fiber_id();
@@ -111,8 +113,9 @@ void AsyncWriter::flush_all() {
 void LogChannel::format(LogEvent::Ptr event, std::ostream &stream, bool if_color) {
   // 时间
   stream << '[';
-  char sec[64], ms[64];
-  auto lct = localtime(&(event->_tv.tv_sec));
+  char sec[32], ms[64];
+  std::tm tm{};
+  auto lct = localtime_r(&event->_tv.tv_sec, &tm);
   strftime(sec, sizeof sec, "%Y-%m-%d %H:%M:%S", lct);
   snprintf(ms, sizeof ms, "%s.%03d", sec, static_cast<int>(event->_tv.tv_usec / 1000));
   stream << ms;
