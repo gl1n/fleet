@@ -1,0 +1,48 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+# 示例中有外网请求、常驻服务和断言演示，只构建，按需手动运行。
+[
+    cc_binary(
+        name = src.removesuffix(".cpp"),
+        srcs = [src],
+        deps = ["//:fleet"],
+    )
+    for src in glob(["test_*.cpp"], exclude = ["test_runtime.cpp"])
+]
+
+# 九个场景共享同一个入口，只编译一次。
+cc_library(
+    name = "runtime_main",
+    testonly = True,
+    srcs = ["test_runtime.cpp"],
+    linkstatic = True,
+    deps = ["//:fleet"],
+)
+
+cc_binary(
+    name = "test_runtime",
+    testonly = True,
+    deps = [":runtime_main"],
+)
+
+[
+    cc_test(
+        name = "runtime_" + scenario,
+        size = "small",
+        args = [scenario],
+        deps = [":runtime_main"],
+    )
+    for scenario in [
+        "burst",
+        "cancellation",
+        "deadlines",
+        "events",
+        "fibers",
+        "hooks",
+        "scheduler",
+        "server",
+        "timers",
+    ]
+]

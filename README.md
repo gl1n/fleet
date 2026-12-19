@@ -2,15 +2,19 @@
 
 ### 构建和回归测试
 
-在 Linux 上使用 CMake 和支持 C++14 的编译器。
+在 Linux 上安装 Bazelisk 和支持 C++14 的编译器。项目通过 `.bazelversion` 固定 Bazel 9.4.0，首次构建需要联网下载依赖。
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build -j4
-(cd build && ctest --output-on-failure)
+bazel build //...
+bazel test //...
 ```
 
-CTest 只运行有限时长的本机测试。需要外网、持续监听或演示断言的示例仍可单独运行。
+- `bazel build //:fleet` 单独构建静态库，产物为 `bazel-bin/libfleet_static.a`。
+- `bazel test //tests:runtime_deadlines` 单独运行超时回归测试。默认的九组测试均在本机运行。
+- `bazel run //tests:test_fiber2` 运行协程示例。其余示例使用相同的文件名作为目标名，需要外网、持续监听或演示断言的程序只在手动运行时执行。
+- `bazel build -c dbg //...` 构建调试版本，`bazel test -c opt //...` 验证优化版本。
+
+使用 clangd 时，构建后执行 `python3 tools/compile_commands.py`，在仓库根目录生成 `compile_commands.json`。如果使用了 `-c dbg` 或 `-c opt`，生成时传入相同参数。
 
 ### 调度和退出
 

@@ -1,0 +1,17 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "fleet_static",
+    srcs = glob(["src/*.cpp"]),
+    hdrs = glob(["src/include/*.h"]),
+    linkopts = ["-pthread", "-ldl"],
+    linkstatic = True,
+    strip_include_prefix = "src/include",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "fleet",
+    actual = ":fleet_static",
+    visibility = ["//visibility:public"],
+)
