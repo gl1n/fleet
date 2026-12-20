@@ -3,7 +3,7 @@
 #include <memory>
 
 #include "log.h"
-#include "scheduler.h"
+#include "runtime.h"
 #include "utils.h"
 
 void test_fiber() {
@@ -12,7 +12,7 @@ void test_fiber() {
 
   sleep(1);
   if (--s_count >= 0) {
-    fleet::Scheduler::s_get_this()->schedule(test_fiber, fleet::get_thread_id());  // 把相同的任务放到同一个线程中
+    fleet::Runtime::s_get_this()->schedule(test_fiber, fleet::get_thread_id());  // 把相同的任务放到同一个线程中
   }
 }
 
@@ -22,13 +22,12 @@ int main() {
   fleet::Logger::Instance().add_channel(std::make_shared<fleet::ConsoleChannel>());
 
   InfoL << "main";
-  fleet::Scheduler sc(1, "test");
-  InfoL << "Scheduler constructed";
-  sc.start();
+  fleet::Runtime runtime(1, "test");
+  InfoL << "Runtime constructed";
   sleep(1);
   InfoL << "schedule";
-  sc.schedule(test_fiber);
-  sc.stop();
+  runtime.schedule(test_fiber);
+  runtime.stop();
   InfoL << "over";
   return 0;
 }

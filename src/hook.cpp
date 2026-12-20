@@ -11,7 +11,7 @@
 #include "fd_manager.h"
 #include "fiber.h"
 #include "hook.h"
-#include "iomanager.h"
+#include "runtime.h"
 #include "log.h"
 #include "macro.h"
 #include "timer.h"
@@ -66,10 +66,10 @@ void set_hook_enable(bool flag) { t_hook_enable = flag; }
 }  // namespace fleet
 
 template <typename OriginFun, typename... Args>
-static ssize_t do_io(int fd, OriginFun func, fleet::IOManager::Event event, int timeout_so, Args &&...args) {
+static ssize_t do_io(int fd, OriginFun func, fleet::Runtime::Event event, int timeout_so, Args &&...args) {
   auto call = [&] { return func(fd, std::forward<Args>(args)...); };
-  auto *iom = fleet::is_hook_enable() ? fleet::IOManager::s_get_this() : nullptr;
-  if (!iom) return call();
+  auto *runtime = fleet::is_hook_enable() ? fleet::Runtime::s_get_this() : nullptr;
+  if (!runtime) return call();
   auto ctx = fleet::FdManager::Instance().get_FdCtx(fd);
   if (!ctx || !ctx->is_socket() || ctx->get_user_nonblock()) return call();
 
@@ -88,16 +88,16 @@ static ssize_t do_io(int fd, OriginFun func, fleet::IOManager::Event event, int 
       }
       remaining -= elapsed;
     }
-    if (iom->wait_event(fd, event, remaining, ctx) < 0) return -1;
+    if (runtime->wait_event(fd, event, remaining, ctx) < 0) return -1;
   }
   errno = EBADF;
   return -1;
 }
 
 static bool suspend_for(uint64_t ms) {
-  auto *iom = fleet::is_hook_enable() ? fleet::IOManager::s_get_this() : nullptr;
-  if (!iom) return false;
-  iom->add_timer(ms, [iom, fiber = fleet::Fiber::s_get_this()] { iom->schedule(fiber); });
+  auto *runtime = fleet::is_hook_enable() ? fleet::Runtime::s_get_this() : nullptr;
+  if (!runtime) return false;
+  runtime->add_timer(ms, [runtime, fiber = fleet::Fiber::s_get_this()] { runtime->schedule(fiber); });
   fleet::Fiber::yield_to_hold();
   return true;
 }
@@ -133,12 +133,12 @@ int socket(int domain, int type, int protocol) {
 }
 
 int connect_with_timeout(int fd, const struct sockaddr *address, socklen_t len, uint64_t timeout_ms) {
-  auto *iom = fleet::is_hook_enable() ? fleet::IOManager::s_get_this() : nullptr;
-  auto ctx = iom ? fleet::FdManager::Instance().get_FdCtx(fd) : nullptr;
+  auto *runtime = fleet::is_hook_enable() ? fleet::Runtime::s_get_this() : nullptr;
+  auto ctx = runtime ? fleet::FdManager::Instance().get_FdCtx(fd) : nullptr;
   if (!ctx || !ctx->is_socket() || ctx->get_user_nonblock()) return connect_p(fd, address, len);
   int rc = connect_p(fd, address, len);
   if (rc == 0 || errno != EINPROGRESS) return rc;
-  if (iom->wait_event(fd, fleet::IOManager::WRITE, timeout_ms, ctx) < 0) return -1;
+  if (runtime->wait_event(fd, fleet::Runtime::WRITE, timeout_ms, ctx) < 0) return -1;
 
   int error = 0;
   socklen_t size = sizeof(error);
@@ -154,7 +154,7 @@ int connect(int socket, const struct sockaddr *address, socklen_t address_len) {
 
 int accept(int socket, struct sockaddr *address, socklen_t *address_len) {
   // socket是服务端，fd是客户端
-  int fd = do_io(socket, accept_p, fleet::IOManager::READ, SO_RCVTIMEO, address, address_len);
+  int fd = do_io(socket, accept_p, fleet::Runtime::READ, SO_RCVTIMEO, address, address_len);
   if (fd >= 0 && fleet::is_hook_enable()) {
     fleet::FdManager::Instance().create_FdCtx(fd);
   }
@@ -165,66 +165,66 @@ int accept(int socket, struct sockaddr *address, socklen_t *address_len) {
 // 启用 FORTIFY 后 libc 可能直接调用带长度校验的入口。每次重试仍由 libc 检查缓冲区。
 ssize_t __read_chk(int fd, void *buf, size_t len, size_t capacity) {
   static auto checked = reinterpret_cast<decltype(&__read_chk)>(dlsym(RTLD_NEXT, "__read_chk"));
-  return do_io(fd, checked, fleet::IOManager::READ, SO_RCVTIMEO, buf, len, capacity);
+  return do_io(fd, checked, fleet::Runtime::READ, SO_RCVTIMEO, buf, len, capacity);
 }
 
 ssize_t __recv_chk(int fd, void *buf, size_t len, size_t capacity, int flags) {
   static auto checked = reinterpret_cast<decltype(&__recv_chk)>(dlsym(RTLD_NEXT, "__recv_chk"));
   if (flags & MSG_DONTWAIT) return checked(fd, buf, len, capacity, flags);
-  return do_io(fd, checked, fleet::IOManager::READ, SO_RCVTIMEO, buf, len, capacity, flags);
+  return do_io(fd, checked, fleet::Runtime::READ, SO_RCVTIMEO, buf, len, capacity, flags);
 }
 
 ssize_t __recvfrom_chk(int fd, void *buf, size_t len, size_t capacity, int flags, sockaddr *addr, socklen_t *size) {
   static auto checked = reinterpret_cast<decltype(&__recvfrom_chk)>(dlsym(RTLD_NEXT, "__recvfrom_chk"));
   if (flags & MSG_DONTWAIT) return checked(fd, buf, len, capacity, flags, addr, size);
-  return do_io(fd, checked, fleet::IOManager::READ, SO_RCVTIMEO, buf, len, capacity, flags, addr, size);
+  return do_io(fd, checked, fleet::Runtime::READ, SO_RCVTIMEO, buf, len, capacity, flags, addr, size);
 }
 #endif
 
 ssize_t read(int fd, void *buf, size_t count) {
-  return do_io(fd, read_p, fleet::IOManager::READ, SO_RCVTIMEO, buf, count);
+  return do_io(fd, read_p, fleet::Runtime::READ, SO_RCVTIMEO, buf, count);
 }
 
 ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
-  return do_io(fd, readv_p, fleet::IOManager::READ, SO_RCVTIMEO, iov, iovcnt);
+  return do_io(fd, readv_p, fleet::Runtime::READ, SO_RCVTIMEO, iov, iovcnt);
 }
 
 ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
   if (flags & MSG_DONTWAIT) return recv_p(sockfd, buf, len, flags);
-  return do_io(sockfd, recv_p, fleet::IOManager::READ, SO_RCVTIMEO, buf, len, flags);
+  return do_io(sockfd, recv_p, fleet::Runtime::READ, SO_RCVTIMEO, buf, len, flags);
 }
 
 ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags, struct sockaddr *src_addr, socklen_t *addrlen) {
   if (flags & MSG_DONTWAIT) return recvfrom_p(sockfd, buf, len, flags, src_addr, addrlen);
-  return do_io(sockfd, recvfrom_p, fleet::IOManager::READ, SO_RCVTIMEO, buf, len, flags, src_addr, addrlen);
+  return do_io(sockfd, recvfrom_p, fleet::Runtime::READ, SO_RCVTIMEO, buf, len, flags, src_addr, addrlen);
 }
 
 ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
   if (flags & MSG_DONTWAIT) return recvmsg_p(sockfd, msg, flags);
-  return do_io(sockfd, recvmsg_p, fleet::IOManager::READ, SO_RCVTIMEO, msg, flags);
+  return do_io(sockfd, recvmsg_p, fleet::Runtime::READ, SO_RCVTIMEO, msg, flags);
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {
-  return do_io(fd, write_p, fleet::IOManager::WRITE, SO_SNDTIMEO, buf, count);
+  return do_io(fd, write_p, fleet::Runtime::WRITE, SO_SNDTIMEO, buf, count);
 }
 
 ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
-  return do_io(fd, writev_p, fleet::IOManager::WRITE, SO_SNDTIMEO, iov, iovcnt);
+  return do_io(fd, writev_p, fleet::Runtime::WRITE, SO_SNDTIMEO, iov, iovcnt);
 }
 
 ssize_t send(int socket, const void *msg, size_t len, int flags) {
   if (flags & MSG_DONTWAIT) return send_p(socket, msg, len, flags);
-  return do_io(socket, send_p, fleet::IOManager::WRITE, SO_SNDTIMEO, msg, len, flags);
+  return do_io(socket, send_p, fleet::Runtime::WRITE, SO_SNDTIMEO, msg, len, flags);
 }
 
 ssize_t sendto(int socket, const void *msg, size_t len, int flags, const struct sockaddr *to, socklen_t tolen) {
   if (flags & MSG_DONTWAIT) return sendto_p(socket, msg, len, flags, to, tolen);
-  return do_io(socket, sendto_p, fleet::IOManager::WRITE, SO_SNDTIMEO, msg, len, flags, to, tolen);
+  return do_io(socket, sendto_p, fleet::Runtime::WRITE, SO_SNDTIMEO, msg, len, flags, to, tolen);
 }
 
 ssize_t sendmsg(int socket, const struct msghdr *msg, int flags) {
   if (flags & MSG_DONTWAIT) return sendmsg_p(socket, msg, flags);
-  return do_io(socket, sendmsg_p, fleet::IOManager::WRITE, SO_SNDTIMEO, msg, flags);
+  return do_io(socket, sendmsg_p, fleet::Runtime::WRITE, SO_SNDTIMEO, msg, flags);
 }
 
 int close(int fd) {
@@ -233,7 +233,7 @@ int close(int fd) {
     ctx->cancel_waits();
     manager.del_FdCtx(fd);
   }
-  if (auto *iom = fleet::IOManager::s_get_this()) iom->del_and_trigger_all(fd);
+  if (auto *runtime = fleet::Runtime::s_get_this()) runtime->del_and_trigger_all(fd);
   return close_p(fd);
 }
 

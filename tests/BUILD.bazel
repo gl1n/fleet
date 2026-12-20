@@ -12,7 +12,7 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
     for src in glob(["test_*.cpp"], exclude = ["test_runtime.cpp"])
 ]
 
-# 九个场景共享同一个入口，只编译一次。
+# 各测试场景共享同一个入口，只编译一次。
 cc_library(
     name = "runtime_main",
     testonly = True,
@@ -41,6 +41,7 @@ cc_binary(
         "events",
         "fibers",
         "hooks",
+        "lifecycle",
         "scheduler",
         "server",
         "timers",

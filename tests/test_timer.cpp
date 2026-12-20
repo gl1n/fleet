@@ -1,4 +1,4 @@
-#include "iomanager.h"
+#include "runtime.h"
 #include "log.h"
 #include "timer.h"
 
@@ -9,10 +9,10 @@ void test_timer() {}
 
 int main() {
   LOG_DEFAULT;
-  fleet::IOManager iom;
+  fleet::Runtime runtime;
 
   // 周期不断变大的定时器
-  fleet::Timer::Ptr s_timer = iom.add_timer(
+  fleet::Timer::Ptr s_timer = runtime.add_timer(
       1000,
       [&s_timer]() {
         InfoL << "timer callback, timeout = " << timeout;
@@ -24,5 +24,5 @@ int main() {
         }
       },
       true);
-  iom.stop();
+  runtime.stop();
 }

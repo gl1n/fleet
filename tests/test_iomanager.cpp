@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstring>
 
-#include "iomanager.h"
+#include "runtime.h"
 #include "log.h"
 #include "macro.h"
 
@@ -32,12 +32,12 @@ void do_io_read() {
     return;
   }
   // 当前出去read回调内，不能直接重新add_event，否则会造成重复注册
-  fleet::IOManager::s_get_this()->schedule(watch_io_read);
+  fleet::Runtime::s_get_this()->schedule(watch_io_read);
 }
 
 void watch_io_read() {
   InfoL << "watch_io_read";
-  fleet::IOManager::s_get_this()->add_event(sock_fd, fleet::IOManager::READ, do_io_read);
+  fleet::Runtime::s_get_this()->add_event(sock_fd, fleet::Runtime::READ, do_io_read);
 }
 
 void test_io() {
@@ -54,7 +54,7 @@ void test_io() {
 
   int ret = connect(sock_fd, (const sockaddr *)&servaddr, sizeof(servaddr));
   if (ret == 0) {
-    fleet::IOManager::s_get_this()->add_event(sock_fd, fleet::IOManager::READ, do_io_read);
+    fleet::Runtime::s_get_this()->add_event(sock_fd, fleet::Runtime::READ, do_io_read);
   } else {
     ErrorL << "connect error, errno: " << errno << ", errstr: " << strerror(errno);
   }
@@ -63,7 +63,7 @@ void test_io() {
 int main(int argc, char **argv) {
   LOG_DEFAULT;
   fleet::Logger::Instance().set_async();
-  fleet::IOManager iom(1);
+  fleet::Runtime runtime(1);
 
-  iom.schedule(test_io);
+  runtime.schedule(test_io);
 }

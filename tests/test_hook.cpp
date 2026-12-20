@@ -8,19 +8,19 @@
 
 #include "fd_manager.h"
 #include "hook.h"
-#include "iomanager.h"
+#include "runtime.h"
 #include "log.h"
 
 void test_sleep() {
   InfoL << "test_sleep begin";
-  auto iom = fleet::IOManager::s_get_this();
+  auto runtime = fleet::Runtime::s_get_this();
 
-  iom->schedule([]() {
+  runtime->schedule([]() {
     sleep(2);
     InfoL << "sleep 2";
   });
 
-  iom->schedule([]() {
+  runtime->schedule([]() {
     sleep(3);
     InfoL << "sleep 3";
   });
@@ -64,9 +64,9 @@ int main() {
   LOG_DEFAULT;
   fleet::Logger::Instance().set_async();
 
-  fleet::IOManager iom;
-  // iom.schedule(test_sleep);
-  iom.schedule(test_sock);
+  fleet::Runtime runtime;
+  // runtime.schedule(test_sleep);
+  runtime.schedule(test_sock);
 
   InfoL << "main end";
 

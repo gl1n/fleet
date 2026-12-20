@@ -4,7 +4,7 @@
 #include <cstring>
 
 #include "address.h"
-#include "iomanager.h"
+#include "runtime.h"
 #include "log.h"
 #include "macro.h"
 #include "socket.h"
@@ -61,8 +61,8 @@ int main() {
   fleet::Logger::Instance().set_async();
   // fleet::Logger::Instance().set_level(fleet::LogLevel::Info);
 
-  fleet::IOManager iom(1);
-  iom.schedule(run);
+  fleet::Runtime runtime(1);
+  runtime.schedule(run);
 
   return 0;
 }

@@ -1,7 +1,7 @@
 #include "socket.h"
 #include "fd_manager.h"
 #include "hook.h"
-#include "iomanager.h"
+#include "runtime.h"
 #include "log.h"
 #include "macro.h"
 
@@ -374,13 +374,13 @@ std::string Socket::to_string() const {
   return ss.str();
 }
 
-bool Socket::cancel_read() { return IOManager::s_get_this()->del_event(_sock, fleet::IOManager::READ, true); }
+bool Socket::cancel_read() { return Runtime::s_get_this()->del_event(_sock, fleet::Runtime::READ, true); }
 
-bool Socket::cancel_write() { return IOManager::s_get_this()->del_event(_sock, fleet::IOManager::WRITE, true); }
+bool Socket::cancel_write() { return Runtime::s_get_this()->del_event(_sock, fleet::Runtime::WRITE, true); }
 
-bool Socket::cancel_accept() { return IOManager::s_get_this()->del_event(_sock, fleet::IOManager::READ, true); }
+bool Socket::cancel_accept() { return Runtime::s_get_this()->del_event(_sock, fleet::Runtime::READ, true); }
 
-bool Socket::cancel_all() { return IOManager::s_get_this()->del_and_trigger_all(_sock); }
+bool Socket::cancel_all() { return Runtime::s_get_this()->del_and_trigger_all(_sock); }
 
 void Socket::init_Socket() {
   int val = 1;

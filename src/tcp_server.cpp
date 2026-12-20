@@ -10,7 +10,7 @@
 #include "socket.h"
 
 namespace fleet {
-TCPServer::TCPServer(uint64_t recv_timeout, IOManager *io_worker, IOManager *accept_worker)
+TCPServer::TCPServer(uint64_t recv_timeout, Runtime *io_worker, Runtime *accept_worker)
     : _io_worker(io_worker), _accept_worker(accept_worker), _recv_timeout(recv_timeout) {}
 
 TCPServer::~TCPServer() = default;
@@ -56,7 +56,7 @@ bool TCPServer::bind(const std::vector<Address::Ptr> &addrs, std::vector<Address
 void TCPServer::start() {
   std::lock_guard<std::mutex> lock(_listeners_mutex);
   if (_is_running || _socks.empty()) return;
-  if (!_accept_worker || !_io_worker) throw std::logic_error("TCPServer needs IOManager workers");
+  if (!_accept_worker || !_io_worker) throw std::logic_error("TCPServer needs Runtime workers");
   auto self = shared_from_this();
   // bind 可以发生在未启用 Hook 的线程，先确保所有监听 fd 都已接管。
   for (auto &sock : _socks) {

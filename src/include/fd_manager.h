@@ -9,7 +9,7 @@
 #include "mutex.h"
 
 namespace fleet {
-class IOManager;
+class Runtime;
 class FdCtx : public std::enable_shared_from_this<FdCtx> {
  public:
   using Ptr = std::shared_ptr<FdCtx>;
@@ -35,10 +35,10 @@ class FdCtx : public std::enable_shared_from_this<FdCtx> {
   void set_timeout(int type, uint64_t v);
 
  private:
-  friend class IOManager;
-  // 从注册到协程恢复期间，跨线程 close 可以找到负责唤醒的 IOManager。
+  friend class Runtime;
+  // 从注册到协程恢复期间，跨线程 close 可以找到负责唤醒的 Runtime。
   std::mutex _wait_mutex;
-  IOManager *_owner = nullptr;
+  Runtime *_owner = nullptr;
   unsigned _waiters = 0;
   bool _is_init = false;
   bool _is_socket = false;

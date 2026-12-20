@@ -52,8 +52,8 @@ int main() {
   fleet::Logger::Instance().set_async();
   fleet::Logger::Instance().set_level(fleet::LogLevel::Warn);
 
-  fleet::IOManager iom(2);
-  iom.schedule(run);
+  fleet::Runtime runtime(2);
+  runtime.schedule(run);
 
   return 0;
 }

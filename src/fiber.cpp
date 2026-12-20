@@ -51,8 +51,7 @@ Fiber::Fiber() {
 }
 
 // 这里cb只能传右值，不能传左值
-Fiber::Fiber(std::function<void()> &&cb, size_t stack_size, bool run_in_schduler)
-    : _cb(std::move(cb)), _run_in_scheduler(run_in_schduler) {
+Fiber::Fiber(std::function<void()> &&cb, size_t stack_size) : _cb(std::move(cb)) {
   s_get_this();        // 如果没有主协程，创建之
   _id = ++s_fiber_id;  // 要在主协程创建之后取id
   _stack_size = stack_size ? stack_size : FIBER_STACK_SIZE;

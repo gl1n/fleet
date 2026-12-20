@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "address.h"
-#include "iomanager.h"
+#include "runtime.h"
 #include "socket.h"
 #include "uncopyable.h"
 
@@ -17,8 +17,8 @@ class TCPServer : public std::enable_shared_from_this<TCPServer>, private Uncopy
  public:
   using Ptr = std::shared_ptr<TCPServer>;
 
-  TCPServer(uint64_t recv_timeout, IOManager *io_worker = IOManager::s_get_this(),
-            IOManager *_accept_worker = IOManager::s_get_this());
+  TCPServer(uint64_t recv_timeout, Runtime *io_worker = Runtime::s_get_this(),
+            Runtime *accept_worker = Runtime::s_get_this());
 
   virtual ~TCPServer();
 
@@ -51,9 +51,9 @@ class TCPServer : public std::enable_shared_from_this<TCPServer>, private Uncopy
   // 可能会同时监听多个Socket
   std::vector<Socket::Ptr> _socks;
 
-  IOManager *_io_worker;
+  Runtime *_io_worker;
 
-  IOManager *_accept_worker;
+  Runtime *_accept_worker;
   // 接收超时时间
   std::atomic<uint64_t> _recv_timeout;
   // 服务器名称
