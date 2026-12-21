@@ -10,7 +10,7 @@ bazel test //...
 ```
 
 - `bazel build //:fleet` 单独构建静态库，产物为 `bazel-bin/libfleet_static.a`。
-- `bazel test //tests:runtime_deadlines` 单独运行超时回归测试。默认的十组测试均在本机运行。
+- `bazel test //tests:runtime_deadlines` 单独运行超时回归测试。所有回归测试均在本机运行。
 - `bazel run //tests:test_fiber2` 运行协程示例。其余示例使用相同的文件名作为目标名，需要外网、持续监听或演示断言的程序只在手动运行时执行。
 - `bazel build -c dbg //...` 构建调试版本，`bazel test -c opt //...` 验证优化版本。
 
@@ -51,11 +51,18 @@ int main() {
 - 在工作线程外调用 `stop()` 或析构 `Runtime`，等待已有任务、定时器和 I/O 等待结束。先停止提交新任务、停止 TCP 服务、取消循环定时器并结束仍在等待的连接。停止后可以调用 `start()` 重新启动。
 - `Runtime::s_get_this()` 在工作线程内返回当前实例，在外部返回空指针。受管 socket 在工作线程中等待超时返回 `ETIMEDOUT`，主动取消等待返回 `ECANCELED`。普通文件和未登记的 fd 沿用系统调用行为。
 
+### 跨线程关闭与取消
+
+- `Runtime::add_event()` 和 Hook 的 I/O 等待共用一个 fd 的监听记录。仅注册事件不会修改原始 socket 的阻塞模式，也不会自动启用 Hook。
+- 同一 fd 有监听时由一个 Runtime 负责。重复注册同一方向返回 `EEXIST`，另一个 Runtime 尝试注册返回 `EBUSY`。最后一个监听结束后即可换 Runtime。停止期间及停止后，外部线程的新注册返回 `ECANCELED`。
+- 可从普通线程或其他 Runtime 调用 `Socket::cancel_read()`、`cancel_write()`、`cancel_accept()` 和 `cancel_all()`。成功取消返回 `true`，没有对应等待返回 `false`。取消保留连接，后续可重新等待。
+- 通过 `close()` 关闭 fd 时，框架先取消所有监听。取消会让挂起的 Hook 调用返回 `-1` 并设置 `errno = ECANCELED`，显式注册的回调则在原 Runtime 执行一次。回调执行时 fd 可能已经关闭，不能把回调触发视为仍可读写的保证。只想撤销显式回调时，可在关闭前调用 `del_event(fd, event, false)`。
+
 ### 源码阅读顺序
 
 1. [fiber.cpp](src/fiber.cpp) 中的 `enter()` 和 `yield()` 负责在协程栈与线程原始栈之间切换。
 2. [runtime.cpp](src/runtime.cpp) 中的 `run()` 从队列取任务，`execute()` 恢复协程，`dispatch_ready()` 把就绪事件和到期回调送回队列。
-3. [runtime_io.cpp](src/runtime_io.cpp) 中的 `wait_event()` 登记等待并让出执行权。`complete()` 统一处理就绪、超时和取消，同一次等待只完成一次。
+3. [runtime_io.cpp](src/runtime_io.cpp) 中的 `wait_event()` 登记等待并让出执行权。`complete_locked()` 统一处理就绪、超时和取消，同一次等待只完成一次。
 4. [poller.cpp](src/poller.cpp) 封装 Linux 事件监听，[timer.cpp](src/timer.cpp) 维护定时器队列。两者都不直接操作协程。
 5. [hook.cpp](src/hook.cpp) 中的 `do_io()` 在读写暂时无法完成时调用 `wait_event()`，恢复后重试系统调用。
 

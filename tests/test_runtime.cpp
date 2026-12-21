@@ -250,6 +250,129 @@ void cancellation() {
   close(pair[1]);
 }
 
+void event_close() {
+  Runtime runtime;
+  std::atomic<int> hits{0};
+  for (bool managed : {true, false}) {
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    if (managed) CHECK(FdManager::Instance().create_FdCtx(pair[0]));
+    int flags = fcntl_p(pair[0], F_GETFL);
+    CHECK(runtime.add_event(pair[0], Runtime::READ, [&] {
+      CHECK(Runtime::s_get_this() == &runtime);
+      ++hits;
+    }) == 0);
+    // 单独监听不能接管原始 socket 或改变其阻塞模式。
+    CHECK(fcntl_p(pair[0], F_GETFL) == flags);
+    CHECK(bool(FdManager::Instance().get_FdCtx(pair[0])) == managed);
+    CHECK(close(pair[0]) == 0);
+    CHECK(!runtime.del_event(pair[0], Runtime::READ, false));
+    CHECK(!FdManager::Instance().get_FdCtx(pair[0]));
+    close(pair[1]);
+  }
+  runtime.stop();
+  CHECK(hits == 2);
+}
+
+void event_lifetime() {
+  Runtime runtime, other;
+  int pair[2], replacement[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, replacement) == 0);
+  const int fd = pair[0];
+  auto &manager = FdManager::Instance();
+  auto old = manager.create_FdCtx(fd);
+  CHECK(old);
+  CHECK(runtime.add_event(fd, Runtime::READ, [] { CHECK(false); }) == 0);
+  CHECK(other.add_event(fd, Runtime::READ, [] {}) == -1 && errno == EBUSY);
+  CHECK(runtime.del_event(fd, Runtime::READ, false));
+  CHECK(close(fd) == 0 && old->is_close());
+
+  // 强制复用编号，旧上下文不应取消新连接的监听。
+  CHECK(dup2(replacement[0], fd) == fd);
+  CHECK(other.add_event(fd, Runtime::READ, [] { CHECK(false); }) == 0);
+  auto current = manager.create_FdCtx(fd);
+  CHECK(current && current != old);
+  old->cancel_waits();
+  CHECK(other.del_event(fd, Runtime::READ, false));
+  other.stop();
+  CHECK(other.add_event(fd, Runtime::READ, [] {}) == -1 && errno == ECANCELED);
+
+  // 静默移除回调可能析构其捕获的最后一个对象，进而再次进入 close。
+  auto holder = std::shared_ptr<void>(nullptr, [fd](void *) { CHECK(close(fd) == 0); });
+  CHECK(runtime.add_event(fd, Runtime::READ, [holder] { CHECK(false); }) == 0);
+  holder.reset();
+  CHECK(runtime.del_event(fd, Runtime::READ, false));
+  CHECK(current->is_close());
+  runtime.stop();
+  close(pair[1]);
+  close(replacement[0]);
+  close(replacement[1]);
+}
+
+void socket_cancel() {
+  Runtime owner, other;
+  Socket::Ptr sock;
+  std::promise<void> waiting;
+  std::atomic<int> resumed{0};
+  owner.schedule([&] {
+    sock = Socket::create_UDP_Socket4();
+    CHECK(sock->is_valid());
+    owner.schedule([&] { waiting.set_value(); });
+    char c;
+    CHECK(sock->recv(&c, 1) == -1 && errno == ECANCELED);
+    ++resumed;
+  });
+  waiting.get_future().get();
+  other.schedule([&] {
+    CHECK(!sock->cancel_write());
+    CHECK(sock->cancel_read());
+    CHECK(!sock->cancel_read());
+  });
+  other.stop();
+  owner.stop();
+  CHECK(resumed == 1);
+
+  // 取消后仍可在另一 Runtime 注册，普通线程也能取消。
+  int fd = sock->get_socket();
+  other.start();
+  CHECK(other.add_event(fd, Runtime::READ, [&] { ++resumed; }) == 0);
+  CHECK(sock->cancel_all());
+  CHECK(!sock->cancel_all());
+
+  // 在同一工作线程完成注册和取消，避免可写事件先被 epoll 取走。
+  other.schedule([&] {
+    CHECK(other.add_event(fd, Runtime::READ, [&] { ++resumed; }) == 0);
+    CHECK(other.add_event(fd, Runtime::WRITE, [&] { ++resumed; }) == 0);
+    CHECK(sock->cancel_write());
+    CHECK(!sock->cancel_write());
+    CHECK(sock->cancel_read());
+
+    // 无回调的 add_event 保存当前协程。直接取消等待也不能关闭 socket。
+    auto ctx = FdManager::Instance().get_FdCtx(fd);
+    CHECK(ctx && other.add_event(fd, Runtime::READ) == 0);
+    ctx->cancel_waits();
+    Fiber::yield_to_hold();
+    CHECK(!ctx->is_close());
+    ++resumed;
+  });
+  other.stop();
+  CHECK(resumed == 5);
+  CHECK(!sock->cancel_accept());
+  CHECK(fcntl_p(fd, F_GETFD) >= 0);
+  CHECK(sock->close());
+  CHECK(!sock->cancel_read());
+
+  auto listener = Socket::create_TCP_Socket4();
+  CHECK(listener->bind(Address::lookup_any_IPAddress("127.0.0.1:0")));
+  CHECK(listener->listen());
+  owner.start();
+  CHECK(owner.add_event(listener->get_socket(), Runtime::READ, [&] { ++resumed; }) == 0);
+  CHECK(listener->cancel_accept());
+  owner.stop();
+  CHECK(resumed == 6);
+}
+
 void deadlines() {
   Runtime runtime(4);
   std::atomic<int> done{0};
@@ -319,6 +442,12 @@ int main(int argc, char **argv) {
     events();
   else if (test == "cancellation")
     cancellation();
+  else if (test == "event_close")
+    event_close();
+  else if (test == "event_lifetime")
+    event_lifetime();
+  else if (test == "socket_cancel")
+    socket_cancel();
   else if (test == "deadlines")
     deadlines();
   else if (test == "fibers")

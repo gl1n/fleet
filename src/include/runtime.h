@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -40,6 +41,7 @@ class Runtime final {
   Timer::Ptr add_condition_timer(uint64_t ms, std::function<void()> cb, std::weak_ptr<void> condition,
                                  bool repeat = false);
 
+  // 同一 fd 的所有监听共享一个 Runtime。最后一个监听结束时解除绑定。
   int add_event(int fd, Event event, const std::function<void()> &cb = nullptr);
   bool del_event(int fd, Event event, bool trigger_task);
   bool del_and_trigger_all(int fd);
@@ -79,16 +81,21 @@ class Runtime final {
     int error = 0;
   };
   using WatchPtr = std::shared_ptr<Watch>;
+  using WatchPair = std::array<WatchPtr, 2>;
   struct Slot {
+    FdCtx::Ptr ctx;
     WatchPtr read, write;
     uint32_t generation = 0;
     WatchPtr &watch(Event event) { return event == READ ? read : write; }
     unsigned mask() const { return (read ? READ : NONE) | (write ? WRITE : NONE); }
   };
 
-  int subscribe(int fd, Event event, const WatchPtr &watch);
+  friend class FdCtx;
+  int subscribe(const FdCtx::Ptr &ctx, Event event, const WatchPtr &watch);
   bool complete(int fd, unsigned events, int error, bool trigger, const WatchPtr &expected = {},
                 uint32_t generation = 0);
+  bool complete_locked(FdCtx &ctx, unsigned events, int error, WatchPair *discard = nullptr,
+                       const WatchPtr &expected = {}, uint32_t generation = 0);
   bool update(int fd, Slot &slot, unsigned mask);
 
   std::string _name;

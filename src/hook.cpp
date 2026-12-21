@@ -227,15 +227,7 @@ ssize_t sendmsg(int socket, const struct msghdr *msg, int flags) {
   return do_io(socket, sendmsg_p, fleet::Runtime::WRITE, SO_SNDTIMEO, msg, flags);
 }
 
-int close(int fd) {
-  auto &manager = fleet::FdManager::Instance();
-  if (auto ctx = manager.get_FdCtx(fd)) {
-    ctx->cancel_waits();
-    manager.del_FdCtx(fd);
-  }
-  if (auto *runtime = fleet::Runtime::s_get_this()) runtime->del_and_trigger_all(fd);
-  return close_p(fd);
-}
+int close(int fd) { return fleet::FdManager::Instance().close_fd(fd); }
 
 int fcntl(int fd, int cmd, ...) {
   va_list va;

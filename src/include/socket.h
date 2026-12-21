@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sys/socket.h>
+#include <atomic>
 #include <memory>
 
 #include "address.h"
@@ -117,6 +118,7 @@ class Socket : public std::enable_shared_from_this<Socket>, Uncopyable {
 
   int get_socket() const { return _sock; }
 
+  // 可跨线程取消。返回是否移除了对应监听，保留 socket 供后续使用。
   bool cancel_read();
 
   bool cancel_write();
@@ -133,13 +135,16 @@ class Socket : public std::enable_shared_from_this<Socket>, Uncopyable {
   virtual bool init(int sock);
 
  protected:
-  int _sock;
+  std::atomic<int> _sock;
   int _family;
   int _type;
   int _protocol;
-  bool _is_connected;
+  std::atomic<bool> _is_connected;
   Address::Ptr _local_Address;
   Address::Ptr _remote_Address;
+
+ private:
+  bool cancel_events(unsigned events);
 };
 
 // 对<<重载

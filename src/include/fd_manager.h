@@ -16,6 +16,7 @@ class FdCtx : public std::enable_shared_from_this<FdCtx> {
 
   FdCtx(int fd);
 
+  // 取消已有等待，不关闭 fd，之后还可以重新注册。
   void cancel_waits();
 
   bool is_init() const { return _is_init; }
@@ -36,10 +37,19 @@ class FdCtx : public std::enable_shared_from_this<FdCtx> {
 
  private:
   friend class Runtime;
-  // 从注册到协程恢复期间，跨线程 close 可以找到负责唤醒的 Runtime。
+  friend class FdManager;
+  friend class Socket;
+  FdCtx(int fd, bool manage);
+  bool enable_hook();
+  bool cancel_events(unsigned events);
+  bool cancel_locked(unsigned events);
+
+  // 仅在有监听时绑定 Runtime。读写 _owner 和调用它都必须持有此锁。
+  // 同时操作事件槽时，先锁 _wait_mutex，再锁 Runtime::_event_mutex。
   std::mutex _wait_mutex;
   Runtime *_owner = nullptr;
-  unsigned _waiters = 0;
+  bool _registered = false;  // 仅 FdManager 创建的上下文能绑定 Runtime。
+  std::atomic<bool> _managed{false};
   bool _is_init = false;
   bool _is_socket = false;
   std::atomic<bool> _is_close{false};
@@ -69,12 +79,17 @@ class FdManager {
  public:
   FdCtx::Ptr get_FdCtx(int fd);
   FdCtx::Ptr create_FdCtx(int fd);
-
   void del_FdCtx(int fd);
+  int close_fd(int fd);
 
  private:
+  friend class Runtime;
+  friend class Socket;
+  // 仅监听的 fd 也能被跨线程关闭，但不改变其阻塞模式及 Hook 行为。
+  FdCtx::Ptr track(int fd, bool manage);
+  FdCtx::Ptr lookup(int fd);
+  int release(int fd, bool close_file);
   RWMutexType _fdctxs_mutex;
-  // Mutex _fdctxs_mutex;
   std::unordered_map<int, FdCtx::Ptr> _fdctxs;
 };
 }  // namespace fleet

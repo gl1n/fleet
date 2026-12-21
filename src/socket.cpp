@@ -203,15 +203,10 @@ bool Socket::listen(int backlog) {
 }
 
 bool Socket::close() {
-  if (!_is_connected && _sock == -1) {
-    return true;
-  }
   _is_connected = false;
-  if (_sock != -1) {
-    ::close(_sock);
-    _sock = -1;
-  }
-  return false;
+  int fd = _sock.exchange(-1);
+  if (fd == -1) return true;
+  return ::close(fd) == 0;
 }
 
 int Socket::send(const void *buffer, size_t length, int flags) {
@@ -374,13 +369,21 @@ std::string Socket::to_string() const {
   return ss.str();
 }
 
-bool Socket::cancel_read() { return Runtime::s_get_this()->del_event(_sock, fleet::Runtime::READ, true); }
+bool Socket::cancel_events(unsigned events) {
+  int fd = _sock;
+  if (fd == -1) return false;
+  auto ctx = FdManager::Instance().lookup(fd);
+  // close 先取走编号。若查询期间恰好复用，不能取消新 socket 的事件。
+  return ctx && _sock == fd && ctx->cancel_events(events);
+}
 
-bool Socket::cancel_write() { return Runtime::s_get_this()->del_event(_sock, fleet::Runtime::WRITE, true); }
+bool Socket::cancel_read() { return cancel_events(Runtime::READ); }
 
-bool Socket::cancel_accept() { return Runtime::s_get_this()->del_event(_sock, fleet::Runtime::READ, true); }
+bool Socket::cancel_write() { return cancel_events(Runtime::WRITE); }
 
-bool Socket::cancel_all() { return Runtime::s_get_this()->del_and_trigger_all(_sock); }
+bool Socket::cancel_accept() { return cancel_read(); }
+
+bool Socket::cancel_all() { return cancel_events(Runtime::READ | Runtime::WRITE); }
 
 void Socket::init_Socket() {
   int val = 1;

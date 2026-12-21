@@ -12,12 +12,23 @@ bool Runtime::update(int fd, Slot &slot, unsigned mask) {
   return true;
 }
 
-int Runtime::subscribe(int fd, Event event, const WatchPtr &watch) {
+int Runtime::subscribe(const FdCtx::Ptr &ctx, Event event, const WatchPtr &watch) {
   if (event != READ && event != WRITE) {
     errno = EINVAL;
     return -1;
   }
+  std::lock_guard<std::mutex> binding(ctx->_wait_mutex);
+  if (ctx->is_close() || (ctx->_owner && ctx->_owner != this)) {
+    errno = ctx->is_close() ? EBADF : EBUSY;
+    return -1;
+  }
+  int fd = ctx->_fd;
   std::lock_guard<std::mutex> lock(_event_mutex);
+  // 与 can_exit 在同一把锁下检查，避免最后一个 worker 退出后留下悬空监听。
+  if (_stopping && s_get_this() != this) {
+    errno = ECANCELED;
+    return -1;
+  }
   auto &slot = _slots[fd];
   if (slot.watch(event)) {
     errno = EEXIST;
@@ -27,7 +38,9 @@ int Runtime::subscribe(int fd, Event event, const WatchPtr &watch) {
     if (!slot.mask()) _slots.erase(fd);
     return -1;
   }
+  slot.ctx = ctx;
   slot.watch(event) = watch;
+  ctx->_owner = this;
   return 0;
 }
 
@@ -42,27 +55,19 @@ int Runtime::add_event(int fd, Event event, const std::function<void()> &cb) {
     }
     watch->fiber = Fiber::s_get_this();
   }
-  return subscribe(fd, event, watch);
+  auto ctx = FdManager::Instance().track(fd, false);
+  return ctx ? subscribe(ctx, event, watch) : -1;
 }
 
 int Runtime::wait_event(int fd, Event event, uint64_t timeout, const FdCtx::Ptr &ctx) {
-  if (!ctx || ctx->_fd != fd || s_get_this() != this) {
+  if (!ctx || !ctx->_registered || ctx->_fd != fd || s_get_this() != this) {
     errno = EINVAL;
     return -1;
   }
   auto watch = std::make_shared<Watch>();
   watch->waiting = true;
   watch->fiber = Fiber::s_get_this();
-  {
-    std::lock_guard<std::mutex> lock(ctx->_wait_mutex);
-    if (ctx->is_close() || (ctx->_owner && ctx->_owner != this)) {
-      errno = ctx->is_close() ? EBADF : EBUSY;
-      return -1;
-    }
-    if (subscribe(fd, event, watch) < 0) return -1;
-    ctx->_owner = this;
-    ++ctx->_waiters;
-  }
+  if (subscribe(ctx, event, watch) < 0) return -1;
   Timer::Ptr timer;
   if (timeout != UINT64_MAX) {
     // 回调可能已离开定时器队列。只允许它完成自己的那一次等待。
@@ -70,22 +75,36 @@ int Runtime::wait_event(int fd, Event event, uint64_t timeout, const FdCtx::Ptr 
   }
   Fiber::yield_to_hold();
   if (timer) timer->cancel();
-  {
-    std::lock_guard<std::mutex> lock(ctx->_wait_mutex);
-    if (--ctx->_waiters == 0) ctx->_owner = nullptr;
-  }
   if (!watch->error && !ctx->is_close()) return 0;
   errno = watch->error ? watch->error : EBADF;
   return -1;
 }
 
-// 从槽位移除是唯一的完成点。就绪、超时、关闭、显式取消都必须先取得该槽位。
+// 只在本地查找上下文。释放槽位锁后再锁上下文，与跨线程 close 使用相同锁序。
 bool Runtime::complete(int fd, unsigned events, int error, bool trigger, const WatchPtr &expected,
                        uint32_t generation) {
-  WatchPtr ready[2];
+  FdCtx::Ptr ctx;
+  {
+    std::lock_guard<std::mutex> lock(_event_mutex);
+    auto it = _slots.find(fd);
+    if (it == _slots.end()) return false;
+    ctx = it->second.ctx;
+  }
+  // 静默移除的回调可能在析构时再次 close，必须在两把锁释放之后销毁。
+  WatchPair discard;
+  std::lock_guard<std::mutex> binding(ctx->_wait_mutex);
+  return complete_locked(*ctx, events, error, trigger ? nullptr : &discard, expected, generation);
+}
+
+// 调用者持有 ctx._wait_mutex。就绪、超时、关闭、取消只有一个能摘下同一次监听。
+bool Runtime::complete_locked(FdCtx &ctx, unsigned events, int error, WatchPair *discard, const WatchPtr &expected,
+                              uint32_t generation) {
+  int fd = ctx._fd;
+  WatchPair local;
+  auto &ready = discard ? *discard : local;
   std::lock_guard<std::mutex> lock(_event_mutex);
   auto it = _slots.find(fd);
-  if (it == _slots.end()) return false;
+  if (it == _slots.end() || it->second.ctx.get() != &ctx) return false;
   auto &slot = it->second;
   if (generation && generation != slot.generation) return false;
   if (expected && slot.watch(static_cast<Event>(events)) != expected) return false;
@@ -94,17 +113,23 @@ bool Runtime::complete(int fd, unsigned events, int error, bool trigger, const W
   if (!(events & mask)) return false;
   unsigned remaining = mask & ~events;
   if (!update(fd, slot, remaining)) {
-    if (errno != EBADF && errno != ENOENT) return false;
-    error = EBADF;
+    if (!ctx.is_close()) {
+      if (errno != EBADF && errno != ENOENT) return false;
+      error = EBADF;
+    }
     remaining = NONE;
   }
   if (!(remaining & READ)) ready[0] = std::move(slot.read);
   if (!(remaining & WRITE)) ready[1] = std::move(slot.write);
-  if (!remaining) _slots.erase(it);
+  if (!remaining) {
+    ctx._owner = nullptr;
+    _slots.erase(it);
+  }
 
   for (auto &watch : ready) {
-    // trigger 只控制显式注册的回调。Hook 内部挂起的调用必须返回取消结果。
-    if (!watch || (!trigger && !watch->waiting)) continue;
+    if (!watch) continue;
+    // 即使静默删除，Hook 内部挂起的调用仍需要返回取消结果。
+    if (discard && !watch->waiting) continue;
     watch->error = error;
     if (watch->fiber)
       schedule(std::move(watch->fiber));
