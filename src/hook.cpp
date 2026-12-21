@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <utility>
 
-#include "fd_manager.h"
+#include "fd_registry.h"
 #include "fiber.h"
 #include "hook.h"
 #include "runtime.h"
@@ -70,7 +70,7 @@ static ssize_t do_io(int fd, OriginFun func, fleet::Runtime::Event event, int ti
   auto call = [&] { return func(fd, std::forward<Args>(args)...); };
   auto *runtime = fleet::is_hook_enable() ? fleet::Runtime::s_get_this() : nullptr;
   if (!runtime) return call();
-  auto ctx = fleet::FdManager::Instance().get_FdCtx(fd);
+  auto ctx = fleet::FdRegistry::instance().get(fd);
   if (!ctx || !ctx->is_socket() || ctx->get_user_nonblock()) return call();
 
   auto timeout = ctx->get_timeout(timeout_so);
@@ -127,14 +127,13 @@ int socket(int domain, int type, int protocol) {
   if (fd == -1) {
     return fd;
   }
-  // 创建关于fd的FdCtx
-  fleet::FdManager::Instance().create_FdCtx(fd);
+  fleet::FdRegistry::instance().get_or_create(fd);
   return fd;
 }
 
 int connect_with_timeout(int fd, const struct sockaddr *address, socklen_t len, uint64_t timeout_ms) {
   auto *runtime = fleet::is_hook_enable() ? fleet::Runtime::s_get_this() : nullptr;
-  auto ctx = runtime ? fleet::FdManager::Instance().get_FdCtx(fd) : nullptr;
+  auto ctx = runtime ? fleet::FdRegistry::instance().get(fd) : nullptr;
   if (!ctx || !ctx->is_socket() || ctx->get_user_nonblock()) return connect_p(fd, address, len);
   int rc = connect_p(fd, address, len);
   if (rc == 0 || errno != EINPROGRESS) return rc;
@@ -156,7 +155,7 @@ int accept(int socket, struct sockaddr *address, socklen_t *address_len) {
   // socket是服务端，fd是客户端
   int fd = do_io(socket, accept_p, fleet::Runtime::READ, SO_RCVTIMEO, address, address_len);
   if (fd >= 0 && fleet::is_hook_enable()) {
-    fleet::FdManager::Instance().create_FdCtx(fd);
+    fleet::FdRegistry::instance().get_or_create(fd);
   }
   return fd;
 }
@@ -227,7 +226,7 @@ ssize_t sendmsg(int socket, const struct msghdr *msg, int flags) {
   return do_io(socket, sendmsg_p, fleet::Runtime::WRITE, SO_SNDTIMEO, msg, flags);
 }
 
-int close(int fd) { return fleet::FdManager::Instance().close_fd(fd); }
+int close(int fd) { return fleet::FdRegistry::instance().close_fd(fd); }
 
 int fcntl(int fd, int cmd, ...) {
   va_list va;
@@ -237,7 +236,7 @@ int fcntl(int fd, int cmd, ...) {
     case F_SETFL: {
       int arg = va_arg(va, int);
       va_end(va);
-      fleet::FdCtx::Ptr ctx = fleet::FdManager::Instance().get_FdCtx(fd);
+      fleet::FdContext::Ptr ctx = fleet::FdRegistry::instance().get(fd);
       if (!ctx || ctx->is_close() || !ctx->is_socket()) {
         return fcntl_p(fd, cmd, arg);
       }
@@ -249,7 +248,7 @@ int fcntl(int fd, int cmd, ...) {
       va_end(va);
       // 直接执行用户的命令
       int arg = fcntl_p(fd, cmd);
-      fleet::FdCtx::Ptr ctx = fleet::FdManager::Instance().get_FdCtx(fd);
+      fleet::FdContext::Ptr ctx = fleet::FdRegistry::instance().get(fd);
       if (!ctx || ctx->is_close() || !ctx->is_socket()) {
         return arg;
       }
@@ -313,7 +312,7 @@ int ioctl(int fd, unsigned long request, ...) noexcept {
   void *arg = va_arg(args, void *);
   va_end(args);
   if (request != FIONBIO || !arg) return ioctl_p(fd, request, arg);
-  auto ctx = fleet::FdManager::Instance().get_FdCtx(fd);
+  auto ctx = fleet::FdRegistry::instance().get(fd);
   if (!ctx || !ctx->is_socket()) return ioctl_p(fd, request, arg);
   int enabled = 1;
   int rc = ioctl_p(fd, FIONBIO, &enabled);
@@ -328,7 +327,7 @@ int getsockopt(int socket, int level, int option_name, void *option_value, sockl
 int setsockopt(int fd, int level, int option, const void *value, socklen_t len) {
   int rc = setsockopt_p(fd, level, option, value, len);
   if (!rc && level == SOL_SOCKET && (option == SO_RCVTIMEO || option == SO_SNDTIMEO)) {
-    if (auto ctx = fleet::FdManager::Instance().get_FdCtx(fd)) {
+    if (auto ctx = fleet::FdRegistry::instance().get(fd)) {
       const auto *tv = static_cast<const timeval *>(value);
       uint64_t ms = uint64_t(tv->tv_sec) * 1000 + (tv->tv_usec + 999) / 1000;
       ctx->set_timeout(option, ms ? ms : UINT64_MAX);

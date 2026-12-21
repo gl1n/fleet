@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "fd_manager.h"
+#include "fd_registry.h"
 #include "log.h"
 #include "socket.h"
 
@@ -60,7 +60,7 @@ void TCPServer::start() {
   auto self = shared_from_this();
   // bind 可以发生在未启用 Hook 的线程，先确保所有监听 fd 都已接管。
   for (auto &sock : _socks) {
-    if (!FdManager::Instance().create_FdCtx(sock->get_socket()))
+    if (!FdRegistry::instance().get_or_create(sock->get_socket()))
       throw std::runtime_error("cannot manage listening socket");
   }
   _is_running = true;

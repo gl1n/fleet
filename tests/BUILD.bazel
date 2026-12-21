@@ -42,6 +42,7 @@ cc_binary(
         "event_close",
         "event_lifetime",
         "socket_cancel",
+        "fd_registry",
         "fibers",
         "hooks",
         "lifecycle",

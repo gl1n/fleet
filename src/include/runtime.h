@@ -10,7 +10,7 @@
 #include <string>
 #include <unordered_map>
 
-#include "fd_manager.h"
+#include "fd_registry.h"
 #include "fiber.h"
 #include "poller.h"
 #include "thread.h"
@@ -47,7 +47,7 @@ class Runtime final {
   bool del_and_trigger_all(int fd);
 
   // Hook 使用的单次等待。返回 0 表示就绪，失败时设置 errno。
-  int wait_event(int fd, Event event, uint64_t timeout, const FdCtx::Ptr &ctx);
+  int wait_event(int fd, Event event, uint64_t timeout, const FdContext::Ptr &ctx);
 
  private:
   struct Task {
@@ -83,18 +83,18 @@ class Runtime final {
   using WatchPtr = std::shared_ptr<Watch>;
   using WatchPair = std::array<WatchPtr, 2>;
   struct Slot {
-    FdCtx::Ptr ctx;
+    FdContext::Ptr ctx;
     WatchPtr read, write;
     uint32_t generation = 0;
     WatchPtr &watch(Event event) { return event == READ ? read : write; }
     unsigned mask() const { return (read ? READ : NONE) | (write ? WRITE : NONE); }
   };
 
-  friend class FdCtx;
-  int subscribe(const FdCtx::Ptr &ctx, Event event, const WatchPtr &watch);
+  friend class FdContext;
+  int subscribe(const FdContext::Ptr &ctx, Event event, const WatchPtr &watch);
   bool complete(int fd, unsigned events, int error, bool trigger, const WatchPtr &expected = {},
                 uint32_t generation = 0);
-  bool complete_locked(FdCtx &ctx, unsigned events, int error, WatchPair *discard = nullptr,
+  bool complete_locked(FdContext &ctx, unsigned events, int error, WatchPair *discard = nullptr,
                        const WatchPtr &expected = {}, uint32_t generation = 0);
   bool update(int fd, Slot &slot, unsigned mask);
 

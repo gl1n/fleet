@@ -51,6 +51,21 @@ int main() {
 - 在工作线程外调用 `stop()` 或析构 `Runtime`，等待已有任务、定时器和 I/O 等待结束。先停止提交新任务、停止 TCP 服务、取消循环定时器并结束仍在等待的连接。停止后可以调用 `start()` 重新启动。
 - `Runtime::s_get_this()` 在工作线程内返回当前实例，在外部返回空指针。受管 socket 在工作线程中等待超时返回 `ETIMEDOUT`，主动取消等待返回 `ECANCELED`。普通文件和未登记的 fd 沿用系统调用行为。
 
+### FdRegistry 与分片基准
+
+`fd_registry.h` 中的 `FdRegistry::instance()` 是进程共享的注册表。每个分片有独立的读写锁和哈希表，所有路径按 `fd % N` 选择同一个分片。默认 N 为 64，与 Runtime 和 Worker 的数量无关。分片只隔离不同分片之间的锁竞争，同一 fd 的等待归属仍由 `FdContext` 管理。
+
+```cpp
+auto &registry = fleet::FdRegistry::instance();
+auto ctx = registry.get_or_create(fd);  // 登记并接管 socket
+auto current = registry.get(fd);        // 只查已接管的 fd
+registry.remove(fd);                    // 取消等待，移除记录，保留系统 fd
+```
+
+正常关闭直接调用 `close(fd)`，Hook 会同时清理记录。迁移旧代码时，将 `fd_manager.h`、`FdManager`、`FdCtx` 替换为 `fd_registry.h`、`FdRegistry`、`FdContext`。原来的 `Instance()`、`get_FdCtx()`、`create_FdCtx()`、`del_FdCtx()` 分别改为 `instance()`、`get()`、`get_or_create()`、`remove()`。
+
+运行 `python3 benchmarks/run_fd_registry.py` 对比分片数。负载定义、编译选项和实测结果见[分片基准](benchmarks/README.md)。
+
 ### 跨线程关闭与取消
 
 - `Runtime::add_event()` 和 Hook 的 I/O 等待共用一个 fd 的监听记录。仅注册事件不会修改原始 socket 的阻塞模式，也不会自动启用 Hook。

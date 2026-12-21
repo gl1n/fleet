@@ -12,7 +12,7 @@ bool Runtime::update(int fd, Slot &slot, unsigned mask) {
   return true;
 }
 
-int Runtime::subscribe(const FdCtx::Ptr &ctx, Event event, const WatchPtr &watch) {
+int Runtime::subscribe(const FdContext::Ptr &ctx, Event event, const WatchPtr &watch) {
   if (event != READ && event != WRITE) {
     errno = EINVAL;
     return -1;
@@ -55,11 +55,11 @@ int Runtime::add_event(int fd, Event event, const std::function<void()> &cb) {
     }
     watch->fiber = Fiber::s_get_this();
   }
-  auto ctx = FdManager::Instance().track(fd, false);
+  auto ctx = FdRegistry::instance().track(fd, false);
   return ctx ? subscribe(ctx, event, watch) : -1;
 }
 
-int Runtime::wait_event(int fd, Event event, uint64_t timeout, const FdCtx::Ptr &ctx) {
+int Runtime::wait_event(int fd, Event event, uint64_t timeout, const FdContext::Ptr &ctx) {
   if (!ctx || !ctx->_registered || ctx->_fd != fd || s_get_this() != this) {
     errno = EINVAL;
     return -1;
@@ -83,7 +83,7 @@ int Runtime::wait_event(int fd, Event event, uint64_t timeout, const FdCtx::Ptr 
 // 只在本地查找上下文。释放槽位锁后再锁上下文，与跨线程 close 使用相同锁序。
 bool Runtime::complete(int fd, unsigned events, int error, bool trigger, const WatchPtr &expected,
                        uint32_t generation) {
-  FdCtx::Ptr ctx;
+  FdContext::Ptr ctx;
   {
     std::lock_guard<std::mutex> lock(_event_mutex);
     auto it = _slots.find(fd);
@@ -97,7 +97,7 @@ bool Runtime::complete(int fd, unsigned events, int error, bool trigger, const W
 }
 
 // 调用者持有 ctx._wait_mutex。就绪、超时、关闭、取消只有一个能摘下同一次监听。
-bool Runtime::complete_locked(FdCtx &ctx, unsigned events, int error, WatchPair *discard, const WatchPtr &expected,
+bool Runtime::complete_locked(FdContext &ctx, unsigned events, int error, WatchPair *discard, const WatchPtr &expected,
                               uint32_t generation) {
   int fd = ctx._fd;
   WatchPair local;

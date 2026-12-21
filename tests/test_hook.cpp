@@ -6,7 +6,7 @@
 #include <cstring>
 #include <string>
 
-#include "fd_manager.h"
+#include "fd_registry.h"
 #include "hook.h"
 #include "runtime.h"
 #include "log.h"

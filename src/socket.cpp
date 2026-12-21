@@ -1,5 +1,5 @@
 #include "socket.h"
-#include "fd_manager.h"
+#include "fd_registry.h"
 #include "hook.h"
 #include "runtime.h"
 #include "log.h"
@@ -45,7 +45,7 @@ Socket::Socket(int family, int type, int protocol)
 Socket::~Socket() { close(); }
 
 int64_t Socket::get_send_timeout() {
-  FdCtx::Ptr ctx = FdManager::Instance().get_FdCtx(_sock);
+  FdContext::Ptr ctx = FdRegistry::instance().get(_sock);
   if (ctx) {
     return ctx->get_timeout(SO_SNDTIMEO);
   }
@@ -60,7 +60,7 @@ void Socket::set_send_timeout(int64_t v) {
 }
 
 int64_t Socket::get_recv_timeout() {
-  FdCtx::Ptr ctx = FdManager::Instance().get_FdCtx(_sock);
+  FdContext::Ptr ctx = FdRegistry::instance().get(_sock);
   if (ctx) {
     return ctx->get_timeout(SO_RCVTIMEO);
   }
@@ -107,7 +107,7 @@ Socket::Ptr Socket::accept() {
 }
 
 bool Socket::init(int sock) {
-  FdCtx::Ptr ctx = FdManager::Instance().create_FdCtx(sock);
+  FdContext::Ptr ctx = FdRegistry::instance().get_or_create(sock);
   if (ctx && ctx->is_socket() && !ctx->is_close()) {
     _sock = sock;
     _is_connected = true;
@@ -372,7 +372,7 @@ std::string Socket::to_string() const {
 bool Socket::cancel_events(unsigned events) {
   int fd = _sock;
   if (fd == -1) return false;
-  auto ctx = FdManager::Instance().lookup(fd);
+  auto ctx = FdRegistry::instance().lookup(fd);
   // close 先取走编号。若查询期间恰好复用，不能取消新 socket 的事件。
   return ctx && _sock == fd && ctx->cancel_events(events);
 }

@@ -1,5 +1,6 @@
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <array>
@@ -11,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "fd_registry.h"
 #include "hook.h"
 #include "log.h"
 #include "runtime.h"
@@ -229,10 +231,56 @@ void events() {
   close(pair[1]);
 }
 
+void fd_registry() {
+  auto &registry = FdRegistry::instance();
+  int fd = eventfd(0, EFD_CLOEXEC);
+  CHECK(fd >= 0);
+  std::promise<void> start;
+  auto gate = start.get_future().share();
+  std::array<std::future<FdContext::Ptr>, 8> tasks;
+  for (auto &task : tasks) {
+    task = std::async(std::launch::async, [&, gate] {
+      gate.wait();
+      return registry.get_or_create(fd);
+    });
+  }
+  start.set_value();
+  auto original = tasks[0].get();
+  CHECK(original);
+  for (size_t i = 1; i < tasks.size(); ++i) CHECK(tasks[i].get() == original);
+
+  registry.remove(fd);
+  CHECK(original->is_close() && !registry.get(fd));
+  CHECK(fcntl(fd, F_GETFD) >= 0);
+  auto fresh = registry.get_or_create(fd);
+  CHECK(fresh && fresh != original);
+  CHECK(close(fd) == 0 && fresh->is_close());
+
+  // N + 1 个独立 fd 保证至少有两个落入同一分片。即使同片也不能相互取消。
+  Runtime runtime(2);
+  std::vector<int> fds;
+  std::atomic<int> hits{0};
+  for (size_t i = 0; i <= registry.shard_count(); ++i) {
+    int current = eventfd(0, EFD_CLOEXEC);
+    CHECK(current >= 0 && registry.get_or_create(current));
+    CHECK(runtime.add_event(current, Runtime::READ, [&] { ++hits; }) == 0);
+    fds.push_back(current);
+  }
+  for (int current : fds) {
+    CHECK(registry.get(current));
+    if (current != fds.front()) CHECK(runtime.del_event(current, Runtime::READ, false));
+    CHECK(close(current) == 0);
+    CHECK(!registry.get(current));
+    CHECK(!runtime.del_event(current, Runtime::READ, false));
+  }
+  runtime.stop();
+  CHECK(hits == 1);
+}
+
 void cancellation() {
   int pair[2];
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-  CHECK(FdManager::Instance().create_FdCtx(pair[0]));
+  CHECK(FdRegistry::instance().get_or_create(pair[0]));
   Runtime runtime(3);
   std::promise<void> waiting;
   std::atomic<int> resumed{0};
@@ -256,7 +304,7 @@ void event_close() {
   for (bool managed : {true, false}) {
     int pair[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-    if (managed) CHECK(FdManager::Instance().create_FdCtx(pair[0]));
+    if (managed) CHECK(FdRegistry::instance().get_or_create(pair[0]));
     int flags = fcntl_p(pair[0], F_GETFL);
     CHECK(runtime.add_event(pair[0], Runtime::READ, [&] {
       CHECK(Runtime::s_get_this() == &runtime);
@@ -264,10 +312,10 @@ void event_close() {
     }) == 0);
     // 单独监听不能接管原始 socket 或改变其阻塞模式。
     CHECK(fcntl_p(pair[0], F_GETFL) == flags);
-    CHECK(bool(FdManager::Instance().get_FdCtx(pair[0])) == managed);
+    CHECK(bool(FdRegistry::instance().get(pair[0])) == managed);
     CHECK(close(pair[0]) == 0);
     CHECK(!runtime.del_event(pair[0], Runtime::READ, false));
-    CHECK(!FdManager::Instance().get_FdCtx(pair[0]));
+    CHECK(!FdRegistry::instance().get(pair[0]));
     close(pair[1]);
   }
   runtime.stop();
@@ -280,8 +328,8 @@ void event_lifetime() {
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, replacement) == 0);
   const int fd = pair[0];
-  auto &manager = FdManager::Instance();
-  auto old = manager.create_FdCtx(fd);
+  auto &registry = FdRegistry::instance();
+  auto old = registry.get_or_create(fd);
   CHECK(old);
   CHECK(runtime.add_event(fd, Runtime::READ, [] { CHECK(false); }) == 0);
   CHECK(other.add_event(fd, Runtime::READ, [] {}) == -1 && errno == EBUSY);
@@ -291,7 +339,7 @@ void event_lifetime() {
   // 强制复用编号，旧上下文不应取消新连接的监听。
   CHECK(dup2(replacement[0], fd) == fd);
   CHECK(other.add_event(fd, Runtime::READ, [] { CHECK(false); }) == 0);
-  auto current = manager.create_FdCtx(fd);
+  auto current = registry.get_or_create(fd);
   CHECK(current && current != old);
   old->cancel_waits();
   CHECK(other.del_event(fd, Runtime::READ, false));
@@ -349,7 +397,7 @@ void socket_cancel() {
     CHECK(sock->cancel_read());
 
     // 无回调的 add_event 保存当前协程。直接取消等待也不能关闭 socket。
-    auto ctx = FdManager::Instance().get_FdCtx(fd);
+    auto ctx = FdRegistry::instance().get(fd);
     CHECK(ctx && other.add_event(fd, Runtime::READ) == 0);
     ctx->cancel_waits();
     Fiber::yield_to_hold();
@@ -380,7 +428,7 @@ void deadlines() {
     runtime.schedule([&, i] {
       int pair[2];
       CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-      CHECK(FdManager::Instance().create_FdCtx(pair[0]));
+      CHECK(FdRegistry::instance().get_or_create(pair[0]));
       timeval limit{0, 5000};
       CHECK(setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0);
       char c;
@@ -440,6 +488,8 @@ int main(int argc, char **argv) {
     hooks();
   else if (test == "events")
     events();
+  else if (test == "fd_registry")
+    fd_registry();
   else if (test == "cancellation")
     cancellation();
   else if (test == "event_close")
