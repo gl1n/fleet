@@ -1,49 +1,42 @@
-
-#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "env.h"
-#include "log.h"
+#include "check.h"
 #include "mutex.h"
 #include "thread.h"
 #include "utils.h"
 
-fleet::Mutex s_mutex;
-int count = 0;
+int main() {
+  constexpr int kThreads = 3;
+  constexpr int kIterations = 10000;
+  fleet::Mutex mutex;
+  fleet::Semaphore start;
+  int count = 0;
+  std::vector<fleet::Thread::Ptr> threads;
 
-int main(int argc, char **argv) {
-  LOG_DEFAULT;
-  fleet::Logger::Instance().set_async();
-  fleet::Env::Instance().init(argc, argv);
-  std::vector<fleet::Thread::Ptr> ths;
-  int arg = 123456;
+  CHECK(fleet::Thread::s_get_this() == nullptr);
+  for (int i = 0; i < kThreads; ++i) {
+    const std::string name = "thread_" + std::to_string(i);
+    auto worker = [&, name] {
+      start.wait();
+      auto *self = fleet::Thread::s_get_this();
+      CHECK(self != nullptr);
+      CHECK(self->get_id() == fleet::get_thread_id());
+      CHECK(self->get_name() == name);
+      CHECK(fleet::Thread::s_get_name() == name);
+      CHECK(fleet::get_thread_name() == name);
 
-  for (int i = 0; i < 3; i++) {
-    auto cb = [arg]() {
-      InfoL << "name: " << fleet::Thread::s_get_name();
-      InfoL << " this.name " << fleet::Thread::s_get_this()->get_name();
-      InfoL << "thread name: " << fleet::get_thread_name();
-      InfoL << "id: " << fleet::get_thread_id();
-      InfoL << "this.id: " << fleet::Thread::s_get_this()->get_id();
-
-      InfoL << "arg: " << arg;
-
-      for (int i = 0; i < 10000; i++) {
-        fleet::Mutex::Lock lock(s_mutex);
-        count++;
+      for (int j = 0; j < kIterations; ++j) {
+        fleet::Mutex::Lock lock(mutex);
+        ++count;
       }
     };
-    auto pth = std::make_shared<fleet::Thread>(cb, "thread_" + std::to_string(i));
-
-    ths.push_back(pth);
+    threads.push_back(std::make_shared<fleet::Thread>(worker, name));
   }
 
-  for (int i = 0; i < 3; i++) {
-    ths[i]->join();
-  }
-
-  InfoL << "count = " << count;
-  return 0;
+  // 所有线程创建后再开始计数，让它们竞争同一把锁。
+  for (int i = 0; i < kThreads; ++i) start.post();
+  for (auto &thread : threads) thread->join();
+  CHECK(count == kThreads * kIterations);
 }

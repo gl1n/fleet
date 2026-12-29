@@ -6,12 +6,11 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <cstdio>
-#include <cstdlib>
 #include <future>
 #include <string>
 #include <vector>
 
+#include "check.h"
 #include "fd_registry.h"
 #include "hook.h"
 #include "log.h"
@@ -21,14 +20,6 @@
 #include "utils.h"
 
 using namespace fleet;
-
-#define CHECK(expr)                                                                           \
-  do {                                                                                        \
-    if (!(expr)) {                                                                            \
-      std::fprintf(stderr, "%s:%d %s failed (errno=%d)\n", __FILE__, __LINE__, #expr, errno); \
-      std::abort();                                                                           \
-    }                                                                                         \
-  } while (false)
 
 void timers() {
   auto queue = std::make_shared<detail::TimerQueue>([] {});
@@ -61,7 +52,11 @@ void lifecycle() {
     CHECK(hits == 1);
 
     runtime.start();
-    auto condition = std::make_shared<int>(0);
+    timer = runtime.add_timer(0, [&] {
+      CHECK(Runtime::s_get_this() == &runtime);
+      ++hits;
+    });
+    CHECK(timer);
     runtime.stop();
     CHECK(hits == 2);
 
