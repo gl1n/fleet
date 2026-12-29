@@ -21,10 +21,9 @@ class Timer : public std::enable_shared_from_this<Timer> {
   bool reset(uint64_t period, bool from_now);
 
  private:
-  Timer(uint64_t period, std::function<void()> cb, bool repeat, const std::shared_ptr<detail::TimerQueue> &queue);
+  Timer(uint64_t period, std::function<void()> cb, const std::shared_ptr<detail::TimerQueue> &queue);
   bool reschedule(uint64_t period, bool from_now, bool keep_period);
 
-  bool _repeat;
   uint64_t _period;
   uint64_t _next;
   uint64_t _sequence = 0;

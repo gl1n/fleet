@@ -189,17 +189,8 @@ void Runtime::dispatch_ready() {
   for (auto &cb : _timers->collect_expired()) schedule(std::move(cb));
 }
 
-Timer::Ptr Runtime::add_timer(uint64_t ms, std::function<void()> cb, bool repeat) {
-  return _timers->add(ms, std::move(cb), repeat);
+Timer::Ptr Runtime::add_timer(uint64_t ms, std::function<void()> cb) {
+  return _timers->add(ms, std::move(cb));
 }
 
-Timer::Ptr Runtime::add_condition_timer(uint64_t ms, std::function<void()> cb, std::weak_ptr<void> condition,
-                                        bool repeat) {
-  return add_timer(
-      ms,
-      [cb = std::move(cb), condition] {
-        if (auto guard = condition.lock()) cb();
-      },
-      repeat);
-}
 }  // namespace fleet

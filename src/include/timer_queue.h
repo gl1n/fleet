@@ -16,7 +16,7 @@ class TimerQueue : public std::enable_shared_from_this<TimerQueue> {
  public:
   explicit TimerQueue(std::function<void()> notify) : _notify(std::move(notify)) {}
 
-  Timer::Ptr add(uint64_t ms, std::function<void()> cb, bool repeat = false);
+  Timer::Ptr add(uint64_t ms, std::function<void()> cb);
   uint64_t next_timeout();
   std::vector<std::function<void()>> collect_expired();
   bool empty();

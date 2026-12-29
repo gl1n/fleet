@@ -4,8 +4,8 @@
 #include "utils.h"
 
 namespace fleet {
-Timer::Timer(uint64_t period, std::function<void()> cb, bool repeat, const std::shared_ptr<detail::TimerQueue> &queue)
-    : _repeat(repeat), _period(period), _next(get_elapsed_ms() + period), _cb(std::move(cb)), _queue(queue) {}
+Timer::Timer(uint64_t period, std::function<void()> cb, const std::shared_ptr<detail::TimerQueue> &queue)
+    : _period(period), _next(get_elapsed_ms() + period), _cb(std::move(cb)), _queue(queue) {}
 
 bool Timer::cancel() {
   auto owner = _queue.lock();
@@ -39,8 +39,8 @@ bool Timer::reschedule(uint64_t period, bool from_now, bool keep_period) {
 }
 
 namespace detail {
-Timer::Ptr TimerQueue::add(uint64_t ms, std::function<void()> cb, bool repeat) {
-  Timer::Ptr timer(new Timer(ms, std::move(cb), repeat, shared_from_this()));
+Timer::Ptr TimerQueue::add(uint64_t ms, std::function<void()> cb) {
+  Timer::Ptr timer(new Timer(ms, std::move(cb), shared_from_this()));
   std::unique_lock<std::mutex> lock(_mutex);
   insert(timer, lock);
   return timer;
@@ -71,14 +71,7 @@ std::vector<std::function<void()>> TimerQueue::collect_expired() {
   while (!_timers.empty() && _timers.begin()->first <= limit) {
     auto timer = _timers.begin()->second;
     _timers.erase(_timers.begin());
-    if (timer->_repeat) {
-      callbacks.push_back(timer->_cb);
-      timer->_next = now + timer->_period;
-      timer->_sequence = ++_sequence;
-      _timers.emplace(std::make_pair(timer->_next, timer->_sequence), timer);
-    } else {
-      callbacks.push_back(std::move(timer->_cb));
-    }
+    callbacks.push_back(std::move(timer->_cb));
   }
   return callbacks;
 }

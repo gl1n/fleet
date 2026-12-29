@@ -40,12 +40,6 @@ void timers() {
   for (int i = 0; i < 1000; ++i) CHECK(hits[i] == i % 2);
   CHECK(queue->empty());
   CHECK(!handles[1]->cancel());
-  auto repeat = queue->add(
-      10000, [] {}, true);
-  CHECK(repeat->refresh());
-  CHECK(repeat->reset(0, true));
-  CHECK(queue->collect_expired().size() == 1);
-  CHECK(repeat->cancel());
 }
 
 void lifecycle() {
@@ -68,14 +62,6 @@ void lifecycle() {
 
     runtime.start();
     auto condition = std::make_shared<int>(0);
-    timer = runtime.add_condition_timer(
-        0,
-        [&] {
-          CHECK(Runtime::s_get_this() == &runtime);
-          ++hits;
-        },
-        condition);
-    runtime.add_condition_timer(0, [] { CHECK(false); }, {});
     runtime.stop();
     CHECK(hits == 2);
 

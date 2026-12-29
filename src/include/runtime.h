@@ -37,9 +37,7 @@ class Runtime final {
   void schedule(Fiber::Ptr fiber, thread_id_t thread_id = -1);
   void schedule(std::function<void()> cb, thread_id_t thread_id = -1);
 
-  Timer::Ptr add_timer(uint64_t ms, std::function<void()> cb, bool repeat = false);
-  Timer::Ptr add_condition_timer(uint64_t ms, std::function<void()> cb, std::weak_ptr<void> condition,
-                                 bool repeat = false);
+  Timer::Ptr add_timer(uint64_t ms, std::function<void()> cb);
 
   // 同一 fd 的所有监听共享一个 Runtime。最后一个监听结束时解除绑定。
   int add_event(int fd, Event event, const std::function<void()> &cb = nullptr);
