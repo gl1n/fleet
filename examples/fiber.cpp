@@ -16,15 +16,15 @@ int main(int argc, char **argv) {
     auto th = std::make_shared<fleet::Thread>(
         []() {
           auto fiber = std::make_shared<fleet::Fiber>([]() {
-            DebugL << "fiber begin";
+            DebugL << "2";
             fleet::Fiber::yield_to_hold();
-            DebugL << "fiber end";
+            DebugL << "4";
           });
-          InfoL << "original thread after fiber created";
+          InfoL << "1";
           fiber->enter();
-          InfoL << "original thread after fiber entered";
+          InfoL << "3";
           fiber->enter();
-          InfoL << "original after fiber ended";
+          InfoL << "5";
         },
         "");
     ths.push_back(th);
